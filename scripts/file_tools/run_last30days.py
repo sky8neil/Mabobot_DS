@@ -150,12 +150,35 @@ def _terminate_process_tree(child, *, force=False):
             pass
 
 
+def _hermes_home():
+    """Hermes home the gateway runs with (same rules as hermes_skill_service)."""
+    override = (os.getenv("HERMES_HOME") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    if sys.platform == "win32":
+        local = (os.getenv("LOCALAPPDATA") or "").strip()
+        if local:
+            return Path(local) / "hermes"
+    return Path.home() / ".hermes"
+
+
+def _skill_candidates(profile):
+    """Hermes global skills first (Q3), then the retired Codex Profile path."""
+    return (_hermes_home() / "skills" / "last30days",
+            Path.home() / ".codex/mabobot-profiles" / profile / "skills/last30days")
+
+
+def find_skill(profile):
+    for candidate in _skill_candidates(profile):
+        if (candidate / "SKILL.md").is_file() and not candidate.is_symlink():
+            return candidate
+    raise ValueError("对应Profile尚未安装last30days")
+
+
 def run(profile, request):
     if not PROFILE_RE.fullmatch(profile) or sys.version_info < (3, 12):
         raise ValueError("Profile或Python版本无效")
-    skill = Path.home() / ".codex/mabobot-profiles" / profile / "skills/last30days"
-    if not (skill / "SKILL.md").is_file() or skill.is_symlink():
-        raise ValueError("对应Profile尚未安装last30days")
+    skill = find_skill(profile)
     sys.path.insert(0, str(skill / "scripts"))
     from lib import cookie_extract, env
 

@@ -399,7 +399,7 @@ def cancel_scheduled(key: str):
 
 @router.post("/tasks/assistant/{key}/cancel")
 def cancel_assistant(key: str, request: Request):
-    from app.api.endpoints.terminal import require_terminal_access
+    from app.services.terminal_access import require_terminal_access
     tasks = _supervisor()
     if tasks is None:
         raise HTTPException(503, "微信助手暂不可用")

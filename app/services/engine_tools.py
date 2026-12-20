@@ -38,7 +38,7 @@ def tool_catalog():
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
         {"name": "search__web", "description": "Search public web sources without running model tools.",
          "inputSchema": {"type": "object", "properties": {"queries": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4}}, "required": ["queries"], "additionalProperties": False}},
-        {"name": "workspace__execute", "description": "Run a command inside this chat's isolated Linux workspace. Authorized public HTTP(S) access uses a controlled proxy; private networking and host credentials are unavailable.",
+        {"name": "workspace__execute", "description": "Run a command inside this chat's isolated Linux sandbox (executed on the configured host sandbox endpoint; the workspace root is the virtual path /workspace). Authorized public HTTP(S) access uses a controlled proxy; private networking and host credentials are unavailable.",
          "inputSchema": {"type": "object", "properties": {"command": {"type": "string", "minLength": 1, "maxLength": 16000}}, "required": ["command"], "additionalProperties": False}},
         {"name": "workspace__read_file", "description": "Read UTF-8 text from an authorized workspace file; returns at most 64 KiB with a truncation marker.",
          "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 1024}}, "required": ["path"], "additionalProperties": False}},
@@ -47,6 +47,14 @@ def tool_catalog():
         {"name": "workspace__export", "description": "Stage selected final files from /workspace into this request's delivery outputs. Select the returned delivery_refs in _mabobot_files.",
          "inputSchema": {"type": "object", "properties": {"paths": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "minItems": 1, "maxItems": 20}}, "required": ["paths"], "additionalProperties": False}},
     ])
+    from app.services.workspace_exec import exec_mode
+    try:
+        workspace_enabled = exec_mode() != "none"
+    except ExecutionError:
+        workspace_enabled = False
+    if not workspace_enabled:
+        # R-W7: with MABOBOT_WORKSPACE_EXEC=none the workspace tools disappear.
+        result = [item for item in result if not item["name"].startswith("workspace__")]
     return result
 
 
@@ -55,7 +63,7 @@ def allowed_tools(context, *, engine=None):
     from app.services.codex_access_service import codex_access_service
     from app.services.engine_permissions import host_tool_support
     access = codex_access_service.for_chat(chat_name(context), ensure=True,
-        support=host_tool_support() if engine == 'opencode' else None)
+        support=host_tool_support() if engine in {"opencode", "hermes"} else None)
     permissions = access.permissions
     from app.services.creation.tools import NAMES, available
     from app.services import advisor
@@ -299,7 +307,7 @@ class HostToolSession:
             "\nFor questions requiring current facts (news, market prices, schedules), use available authorized search__web and wx_browser tools before claiming information is unavailable or asking the user to look it up. If a source fails, try another authorized source; never invent live data. "
             "Tool availability reflects this chat permission. workspace__execute supports public HTTP(S) through its configured proxy when authorized; never bypass the proxy. "
             "history__read_attachment returns an image directly visible in this session; no image() helper or encoded-text output is needed. history__files exposes this chat archive for workspace analysis. "
-            "\nOpenCode host tools: select returned delivery_refs in _mabobot_files. "
+            "\nHost tools: select returned delivery_refs in _mabobot_files. "
             "Use the returned file paths for local processing. "
             "Files created under /workspace must first be staged with workspace__export. "
             "Use artifacts__list to find refs for files staged in this request. "

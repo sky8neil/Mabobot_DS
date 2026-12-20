@@ -355,12 +355,13 @@ class AssistantReplyGateway(CodexReplyGateway):
             reply_options["output_schema"] = request.output_schema
         from app.services.codex_mention_tool import INSTRUCTIONS, MentionPlan, mention_context, normalize_members
         mention_plan = None
-        if scheduled_delivery and engine == "codex":
+        if scheduled_delivery and engine in {"codex", "hermes"}:
             destination = request.delivery_chat_name or request.chat_name
             mention_plan = MentionPlan(request.chat_name, normalize_members(request.initial_at_users),
                                        delivery_chat=destination)
-            reply_options["instruction_messages"].append({"role": "system", "content":
-                INSTRUCTIONS + "\n本轮回复的实际接收聊天：" + destination + "。@ 成员应属于这个接收聊天。"})
+            if engine == "codex":
+                reply_options["instruction_messages"].append({"role": "system", "content":
+                    INSTRUCTIONS + "\n本轮回复的实际接收聊天：" + destination + "。@ 成员应属于这个接收聊天。"})
         with mention_context(mention_plan):
             envelope = InputEnvelope(rules, canonical(data), canonical(list(request.input_files)),
                 reply_options_json=canonical(reply_options))
@@ -398,7 +399,7 @@ class AssistantReplyGateway(CodexReplyGateway):
             request.usage_capture.append(raw)
         if authored_reply is not None:
             at_users = authored_reply.at_users
-        elif mention_plan is not None and result.engine == "codex":
+        elif mention_plan is not None and result.engine in {"codex", "hermes"}:
             at_users = mention_plan.users
         else:
             at_users = tuple(json.loads(result.structured_json).get("at_users", ())) if result.structured_json.startswith("{") else ()

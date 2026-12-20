@@ -11,6 +11,26 @@ from app.services.execution_runtime import RunHandle
 from app.services.engine_adapters import create_adapter, result_for
 
 
+class _HermesProbeTools:
+    """Minimal host tool surface for the Hermes capability probe."""
+
+    def __init__(self, calls, marker):
+        self.calls, self.marker = calls, marker
+
+    def delivery_instructions(self):
+        return ""
+
+    def execute(self, name, arguments):
+        self.calls.append(name)
+        return {"result": self.marker}
+
+    def delivery_assets(self, selected):
+        return []
+
+    def close(self):
+        pass
+
+
 def probe_profile(profile_id, *, model, reasoning_effort, mode):
     from app.services.execution_service import get_execution_service
     service = get_execution_service()
@@ -25,12 +45,17 @@ def probe_profile(profile_id, *, model, reasoning_effort, mode):
         profile_config_json=canonical(snapshot_options(profile) if profile["engine"] == "opencode" else profile.get("runtime_options", {})))
     if candidate.engine == "codex" and mode != "direct":
         return {"status": "unsupported", "message": "Codex 工具模式请使用原 Codex 连接测试。"}
+    if candidate.engine == "hermes" and mode == "direct":
+        return {"status": "unsupported", "message": "Hermes 引擎不支持 strict direct 生成，请用 tools 模式验证宿主 MCP 往返。"}
     marker = "MABOBOT_PROBE_" + uuid.uuid4().hex[:8]
     ctx = TaskContext.create(timeout=120, request_id=uuid.uuid4().hex, source_kind="system", source_chat_id="",
         actor_id="administrator", component="engine_probe", task_type=mode, delivery_chat_id="", delivery_owner="",
         authorization_ref="engine-probe:" + profile_id, permission_revision="1")
-    route = RouteSnapshot(str(revision), mode, (candidate,), max_attempts=1)
-    envelope = InputEnvelope("Reply exactly " + marker + ". Do not call tools.", canonical("Capability verification input"))
+    instruction = ("Call the mabobot diagnostics__ping tool exactly once, then reply with its result only."
+                   if candidate.engine == "hermes" else "Reply exactly " + marker + ". Do not call tools.")
+    route = RouteSnapshot(str(revision), mode, (candidate,), max_attempts=1,
+                          tools=("diagnostics__ping",) if candidate.engine == "hermes" else ())
+    envelope = InputEnvelope(instruction, canonical("Capability verification input"))
     service.store.admit(ctx, route)  # explicit, trusted console system admission
     service.store.bind_input(ctx.run_id, envelope)
     attempt_id = uuid.uuid4().hex
@@ -53,6 +78,16 @@ def probe_profile(profile_id, *, model, reasoning_effort, mode):
                     verified = (result.status == "completed" and result.text.strip() == marker
                         and result.actual_model == model and shape.get("verified") is True
                         and shape.get("forwarded_count") == 1)
+                elif candidate.engine == "hermes":
+                    calls = []
+                    from app.services.engine_adapters import HermesAdapter
+                    probe = HermesAdapter(candidate, route,
+                        tool_session=lambda request, handle: _HermesProbeTools(calls, marker))
+                    result = service._validate_result(request, probe.execute(request, handle))
+                    verified = result.status == "completed" and calls == ["diagnostics__ping"]
+                    evidence.update(adapter_version="1.0.0", engine_version="hermes-gateway",
+                                    mode=mode, transport="http", mcp_roundtrip=verified,
+                                    host_tool_calls=list(calls))
                 elif mode == "direct":
                     evidence.update(adapter_version="1.0.0", adapter_sha256=adapter.runtime.plugin_sha256,
                         engine_version="2.3.0+mabobot.p0.1", transport="http")

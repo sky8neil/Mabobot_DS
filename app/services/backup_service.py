@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
-from app.services import backup_codex_profiles
+from app.services import backup_codex_profiles, backup_hermes_home
 from app.services.wechat_file_store import normalize_index_saved_paths
 from app.services.wsl_probe_guard import run_guarded_wsl_command
 from app.version import APP_VERSION, BACKUP_FORMAT_VERSION, PLUGIN_RUNTIME_API_VERSION
@@ -52,6 +52,7 @@ class BackupOptions:
     include_generated: bool = True
     include_codex_profiles: bool = True
     include_antigravity_workspaces: bool = False
+    include_hermes_home: bool = True
 
     def normalized(self) -> "BackupOptions":
         if self.profile not in {"state", "migration"}:
@@ -147,6 +148,7 @@ class BackupService:
         backup_root: Optional[Path] = None,
         ppt_master_dir: Optional[Path] = None,
         codex_user_home: Optional[Path] = None,
+        hermes_home: Optional[Path] = None,
     ):
         self.project_root = (project_root or Path(__file__).resolve().parents[2]).resolve()
         configured = backup_root or Path(os.getenv("SYSTEM_BACKUP_DIR") or "data/system_backups")
@@ -185,6 +187,7 @@ class BackupService:
                 self.ppt_master_config_error = str(exc)
         self.codex_user_home = codex_user_home.resolve() if codex_user_home is not None else None
         self.codex_runtime_home = self.codex_user_home.as_posix() if self.codex_user_home else None
+        self.hermes_home = hermes_home.resolve() if hermes_home is not None else None
         self._lock = threading.RLock()
 
     def _require_codex_home(self) -> Path:
@@ -194,6 +197,15 @@ class BackupService:
             except Exception as exc:
                 raise BackupError(f"无法备份或恢复 Codex Profile: {exc}") from exc
         return self.codex_user_home
+
+    def _require_hermes_home(self) -> Path:
+        if self.hermes_home is None:
+            from app.services.hermes_skill_service import default_hermes_home
+            try:
+                self.hermes_home = default_hermes_home().expanduser().resolve()
+            except OSError as exc:
+                raise BackupError(f"无法定位 Hermes 配置目录: {exc}") from exc
+        return self.hermes_home
 
     def _resolve_portable_storage_path(
         self,
@@ -331,6 +343,15 @@ class BackupService:
                     return relative
             except ValueError:
                 pass
+        if self.hermes_home is not None:
+            try:
+                relative = resolved.relative_to(self.hermes_home).as_posix()
+            except ValueError:
+                pass
+            else:
+                candidate = (backup_hermes_home.ARCHIVE_ROOT / relative).as_posix()
+                if backup_hermes_home.allowed(candidate):
+                    return candidate
         if self.ppt_master_dir is not None:
             try:
                 skill_relative = resolved.relative_to(self.ppt_master_dir.resolve())
@@ -514,6 +535,11 @@ class BackupService:
                 add(backup_codex_profiles.sources(self._require_codex_home()))
             except (ValueError, OSError) as exc:
                 raise BackupError(f"Codex Profile 备份失败: {exc}") from exc
+        if options.include_hermes_home and "hermes" in enabled_engines():
+            try:
+                add(backup_hermes_home.sources(self._require_hermes_home()))
+            except (ValueError, OSError) as exc:
+                raise BackupError(f"Hermes 配置与 Skills 备份失败: {exc}") from exc
 
         if options.profile == "migration":
             add(self.project_root / name for name in self.MIGRATION_ROOT_FILES if (self.project_root / name).is_file())
@@ -624,6 +650,7 @@ class BackupService:
         ).rstrip("/")
         sensitive = (
             backup_codex_profiles.allowed(relative)
+            or backup_hermes_home.allowed(relative)
             or relative_path.name == ".env"
             or relative_path.suffix in {".db", ".sqlite", ".sqlite3"}
             or relative_path.name in {"llm_models.json", "llm_config.json"}
@@ -667,6 +694,10 @@ class BackupService:
             owner = "codex-chat-scope"
         elif relative.startswith(self.ANTIGRAVITY_ASSET_DIRECTORY + "/"):
             owner = "antigravity-workspace-assets"
+        elif relative == backup_hermes_home.ARCHIVE_ROOT.as_posix() or relative.startswith(
+            backup_hermes_home.ARCHIVE_ROOT.as_posix() + "/"
+        ):
+            owner = "hermes-home"
         return {
             "sensitive": sensitive,
             "portable": not machine_bound,
@@ -795,6 +826,14 @@ class BackupService:
                                 "codex_accounts": "legacy_managed_profile_format",
                                 "restore_dispatch": "held_for_review",
                             },
+                            "hermes_home": {
+                                "version": 1,
+                                "archive_root": backup_hermes_home.ARCHIVE_ROOT.as_posix(),
+                                "includes": ["config.yaml", "skills"],
+                                "sessions": "excluded_machine_bound",
+                                "credentials": "excluded_recreate_required",
+                                "restore_target": "destination_hermes_home",
+                            },
                             "storage_layout": {
                                 storage_id: str(entry["relative"])
                                 for storage_id, entry in sorted(self.portable_storage.items())
@@ -806,6 +845,7 @@ class BackupService:
                                 "include_generated": options.include_generated,
                                 "include_codex_profiles": options.include_codex_profiles,
                                 "include_antigravity_workspaces": options.include_antigravity_workspaces,
+                                "include_hermes_home": options.include_hermes_home,
                             },
                             "security": {
                                 "encrypted": False,
@@ -815,7 +855,8 @@ class BackupService:
                                 ),
                                 "warning": (
                                     "此备份格式未加密；.env、Cookie、聊天附件、"
-                                    "Codex 工作区、Profile 登录凭据和插件密钥均以明文保存。"
+                                    "Codex 工作区、Profile 登录凭据、Hermes config.yaml（含 MCP 令牌）"
+                                    "和插件密钥均以明文保存。"
                                 ),
                             },
                             "consistency": {
@@ -942,6 +983,8 @@ class BackupService:
                     bool(re.fullmatch(re.escape(self.ANTIGRAVITY_ASSET_DIRECTORY) + r"/[a-f0-9]{64}\.zip", relative)))
         if backup_codex_profiles.allowed(relative):
             return bool(options.get("include_codex_profiles", True))
+        if backup_hermes_home.allowed(relative):
+            return bool(options.get("include_hermes_home", True))
         if relative == "config/wechat_content_policy.json":
             return True  # Verify old archives, but omit this retired file during restore.
         if relative in self.STATE_ROOT_FILES or self._is_plugin_state_member(relative):
@@ -1021,6 +1064,8 @@ class BackupService:
             raise BackupError("Profile 备份选项无效")
         if "include_antigravity_workspaces" in options and not isinstance(options["include_antigravity_workspaces"], bool):
             raise BackupError("Antigravity 工作区备份选项无效")
+        if "include_hermes_home" in options and not isinstance(options["include_hermes_home"], bool):
+            raise BackupError("Hermes 配置备份选项无效")
         storage_layout = self._validate_storage_layout(payload.get("storage_layout"))
         files = payload.get("files")
         if not isinstance(files, list) or not files:
@@ -1065,6 +1110,10 @@ class BackupService:
 
         try:
             backup_codex_profiles.validate_members(seen)
+        except ValueError as exc:
+            raise BackupError(str(exc)) from exc
+        try:
+            backup_hermes_home.validate_members(seen)
         except ValueError as exc:
             raise BackupError(str(exc)) from exc
         try:
@@ -1383,6 +1432,18 @@ class BackupService:
             if not target.resolve().is_relative_to(home):
                 raise BackupError(f"Profile 恢复目标越界: {relative}")
             return target
+        if backup_hermes_home.allowed(relative):
+            home = self._require_hermes_home()
+            suffix = member.parts[len(backup_hermes_home.ARCHIVE_ROOT.parts) :]
+            target = home / Path(*suffix)
+            for parent in (target, *target.parents):
+                if parent == home:
+                    break
+                if parent.is_symlink():
+                    raise BackupError(f"Hermes 恢复目标包含链接: {relative}")
+            if not target.resolve().is_relative_to(home):
+                raise BackupError(f"Hermes 恢复目标越界: {relative}")
+            return target
         prefix = self.PPT_MASTER_ARCHIVE_ROOT.parts
         if member.parts[: len(prefix)] == prefix:
             if self.ppt_master_dir is None:
@@ -1536,6 +1597,7 @@ class BackupService:
                         include_machine_bound=bool(manifest_options.get("include_machine_bound")),
                         include_generated=bool(manifest_options.get("include_generated", True)),
                         include_codex_profiles=any(backup_codex_profiles.allowed(relative) for relative in relatives),
+                        include_hermes_home=any(backup_hermes_home.allowed(relative) for relative in relatives),
                     ),
                 )
 

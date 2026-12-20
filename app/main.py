@@ -40,7 +40,6 @@ from .core.wechat_manager import WeChatManager
 from .models.base import create_tables, SessionLocal
 from .api.endpoints import assistant, assistant_judges, assistant_roles, automation, backups, capabilities, chat_policies, codex_profiles, operations, system, settings, plugins, wechat, permissions, dashboard
 from .api.endpoints import assistant_capabilities, creation, codex_skills, codex_permissions, email_notifications, image_generation
-from .api.endpoints import terminal
 from .api import internal as internal_api
 from .api import codex_proxy
 from .api import codex_jobs
@@ -534,6 +533,19 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning("Codex runtime startup failed: %s", e)
 
+        # Hermes host tool endpoint: Hermes spawns scripts/hermes/mcp_server.py
+        # from its static mcp_servers config, which needs this fixed loopback
+        # address already listening. Disabled engines never open the port.
+        hermes_host_mcp = None
+        try:
+            from .services.engine_deployment import enabled_engines
+            if "hermes" in enabled_engines():
+                from .services.hermes_mcp import get_hermes_host_mcp
+                hermes_host_mcp = get_hermes_host_mcp()
+                logger.info("Hermes host MCP endpoint listening on 127.0.0.1:%s", hermes_host_mcp.port)
+        except Exception as e:
+            logger.error("Hermes host MCP endpoint could not start: %s", e)
+
         # Recovery assumes the previous Web process is no longer executing these runs.
         # External inspection of the engine service must not trigger it.
         from app.services.execution_service import get_execution_service
@@ -626,6 +638,7 @@ async def lifespan(app: FastAPI):
         app.state.monitor_service = monitor_service
         app.state.codex_runtime = agent_runtime
         app.state.assistant_runtime = assistant_runtime
+        app.state.hermes_host_mcp = hermes_host_mcp
         from app.services.scheduled_task_runtime import get_scheduled_runtime
         app.state.scheduled_runtime = get_scheduled_runtime()
         if not recovery_pending():
@@ -656,6 +669,9 @@ async def lifespan(app: FastAPI):
         if codex_warmup is not None:
             # Cancelling the executor Future would leave its thread starting workers.
             await asyncio.gather(asyncio.shield(codex_warmup), return_exceptions=True)
+        if getattr(app.state, "hermes_host_mcp", None) is not None:
+            await asyncio.to_thread(app.state.hermes_host_mcp.close)
+            logger.info("Hermes host MCP endpoint stopped")
         from app.services.chat_test_lab import lab
         await asyncio.to_thread(lab.stop)
         from app.services import execution_service
@@ -698,12 +714,6 @@ async def lifespan(app: FastAPI):
             await loop.run_in_executor(None, get_codex_runtime_registry().stop_all)
         except Exception as e:
             logger.warning("Codex Profile runtimes shutdown failed: %s", e)
-
-        try:
-            from app.services.terminal_service import get_terminal_service
-            await asyncio.to_thread(get_terminal_service().stop_all)
-        except Exception as e:
-            logger.warning("Terminal shutdown failed: %s", type(e).__name__)
 
         if wechat_manager:
             wechat_manager.stop()
@@ -749,6 +759,10 @@ if cors_origins:
         allow_headers=["Content-Type"],
     )
 
+# Codex 已退役：/api/codex/jobs 与 /api/codex/v1 直接 410（见 app/api/codex_retirement.py）。
+from .api.codex_retirement import RetiredEngineMiddleware  # noqa: E402
+app.add_middleware(RetiredEngineMiddleware)
+
 
 # 注册路由
 app.include_router(system.router, prefix="/api/system", tags=["system"])
@@ -773,7 +787,6 @@ app.include_router(ai_jobs.router, prefix="/api/ai/jobs", tags=["ai-jobs"])
 app.include_router(assistant_capabilities.router, prefix="/api/assistant-capabilities", tags=["capabilities"])
 app.include_router(creation.router, prefix="/api/creation", tags=["creation"])
 app.include_router(image_generation.router, prefix="/api/image-generation", tags=["image-generation"])
-app.include_router(terminal.router, prefix="/api/terminal", tags=["terminal"])
 app.include_router(codex_permissions.router, prefix="/api/codex/permissions", tags=["codex-permissions"])
 app.include_router(codex_skills.router, prefix="/api/codex/profiles", tags=["codex-skills"])
 app.include_router(wechat.router, prefix="/api/wechat", tags=["wechat"])

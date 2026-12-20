@@ -86,11 +86,10 @@ WSL 账号保存在 Linux 用户的私有目录，Windows 不读取原生认证�
 
 Codex 保留已有升级与回退入口；停用 Codex 时不检查或执行其升级。普通运行时滚动更新的旧池等待活跃调用释放，任务自身超时与显式关闭仍按原规则处理。
 
-## 终端、Skills 与旧接口
+## 终端（已退役）、Skills 与旧接口
 
-- 终端页面按引擎列出 Profile。旧 `/api/terminal/sessions` 请求省略 `engine` 时仍选择 Codex；OpenCode 请求显式携带 `engine: "opencode"`、`full_access: false`。不接受浏览器传入命令、包装脚本路径或上游地址。
-- OpenCode 终端使用独立控制目录与宿主生成的包装脚本，清除宿主 API key 环境变量，禁用项目配置自动加载和自动更新。它是管理员的交互终端，不属于普通群工具权限。Codex 的“完整访问”选项不套用到 OpenCode。
-- 原回环 / 同源 / 已验证 Tailscale Serve 边界、私有 ttyd 凭据和进程身份校验保留。
+- ~~终端页面按引擎列出 Profile。旧 `/api/terminal/sessions` 请求省略 `engine` 时仍选择 Codex；OpenCode 请求显式携带 `engine: "opencode"`、`full_access: false`。~~ **2026-12-19 起终端页、`/api/terminal/*`、`terminal_service` 与 `full_access` 已整体删除（Q2 / D3），见 [TERMINAL.md](TERMINAL.md)。**
+- 原同源 / Tailscale Serve 来源校验保留在 `app/services/terminal_access.py`（仍被创作接口和取消助手任务接口使用）。
 - Codex Skills 继续使用原 Profile-local 存储和旧接口。受管 OpenCode 的原生 Skills 自动加载仍关闭；通用 `/api/engines/profiles/{id}/skills` 返回明确的 unsupported 状态，不去读取 Codex Skills。任务规则与授权工具继续由宿主注入。
 - 原 `/api/codex/*`、旧固定 Codex 卡和字符串插件包装不随默认聊天引擎改变。旧 `mabowx-v2` 备份和 Codex 受管 Profile 恢复仍可读。
 

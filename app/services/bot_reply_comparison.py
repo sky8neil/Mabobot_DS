@@ -39,10 +39,17 @@ def prepare_comparison(request, db):
     source = base_source(db, user.id)
     if not source.get('available'):
         raise HTTPException(422, source.get('notice') or '无法读取基础指令原文')
-    try:
-        profile = get_codex_profile_service().get_profile(source['profile_id'])
-    except Exception as exc:
-        raise HTTPException(503, '无法读取测试 Profile，请检查 Codex 运行环境') from exc
+    from app.services.engine_permissions import selected_engine
+    engine = selected_engine(user)
+    if engine == 'hermes':
+        from app.services.hermes_base_source import hermes_profile_for_chat, hermes_profile_view
+        profile_id, raw_profile = hermes_profile_for_chat(user)
+        profile = hermes_profile_view(profile_id, raw_profile) if raw_profile else None
+    else:
+        try:
+            profile = get_codex_profile_service().get_profile(source['profile_id'])
+        except Exception as exc:
+            raise HTTPException(503, '无法读取测试 Profile，请检查 Codex 运行环境') from exc
     if not profile or not profile.get('available') or profile.get('model') != source['model']:
         raise HTTPException(409, 'Profile 不可用或模型已变化，请刷新后重试')
     role_data = row_data(db, ChatBotRole, role.id)
@@ -78,7 +85,7 @@ def prepare_comparison(request, db):
         if spec['effort'] in (None,'inherit'): spec.pop('effort')
         specs.append(spec)
     history = next((m['content'] for m in specs[0]['input_messages'] if '以下是历史资料' in m['content']), '')
-    return {'profile':profile, 'specs':specs, 'decision_rules':[rules,{**rules,**request.rule_draft}], 'personas':[normalize_legacy_prompt(saved_role['prompt']),normalize_legacy_prompt({**saved_role,**request.draft}['prompt'])], 'context':{'chat_name':user.chat_name,
+    return {'profile':profile, 'specs':specs, 'engine':engine, 'decision_rules':[rules,{**rules,**request.rule_draft}], 'personas':[normalize_legacy_prompt(saved_role['prompt']),normalize_legacy_prompt({**saved_role,**request.draft}['prompt'])], 'context':{'chat_name':user.chat_name,
         'captured_at':captured_at, 'message_count':len(rows), 'history':history,
         'fingerprint':hashlib.sha256(json.dumps(specs[0]['input_messages'],ensure_ascii=False).encode()).hexdigest()},
         'notice':'两次真实模型调用，共用正式回复读取器生成的近期聊天背景。独立测试会话，不发送微信、不写入聊天历史；工具与正式旧线程的隐含上下文不参与。'}

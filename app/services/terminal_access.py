@@ -185,3 +185,27 @@ def verified_console_origin(connection, discover, *, websocket=False, local_only
         if expected_origin not in allowed:
             raise ValueError()
     return expected_origin
+
+
+def require_terminal_access(connection, *, mutation=False, websocket=False, local_only=False):
+    """Accept direct localhost or this node's verified Tailscale Serve routes.
+
+    Moved here from the retired terminal endpoint (P5) because the assistant
+    task-cancel route still uses the same console-origin check.
+    """
+    from fastapi import HTTPException
+    try:
+        expected_origin = verified_console_origin(connection, discover_serve_origins,
+                                                  websocket=websocket, local_only=local_only)
+        if connection.headers.get("sec-fetch-site", "").lower() == "cross-site":
+            raise ValueError()
+        origin = connection.headers.get("origin", "")
+        if origin:
+            if origin_key(origin) != expected_origin:
+                raise ValueError()
+        elif mutation or websocket:
+            raise ValueError()
+    except (AttributeError, ValueError, TypeError, KeyError, IndexError):
+        detail = ("请通过本机地址操作 Antigravity 任务" if local_only
+                  else "请通过本机地址或当前节点已配置的 Tailscale Serve 地址访问终端")
+        raise HTTPException(403, detail) from None

@@ -157,7 +157,7 @@ const App = {
         if (this.isLoading) return;
         await Promise.all([this.refreshBotServiceState({ quiet: true }), this.refreshProcessing()]);
         // Don't auto-refresh settings or forms to avoid overwriting user input
-        if (['settings', 'users', 'roles', 'llm', 'media', 'usage', 'terminal'].includes(this.currentTab)) return;
+        if (['settings', 'users', 'roles', 'llm', 'media', 'usage'].includes(this.currentTab)) return;
 
         await this.loadTab(this.currentTab, true);
     },
@@ -193,9 +193,6 @@ const App = {
                     break;
                 case 'codex':
                     await CodexCenter.load({ quiet: isBackground });
-                    break;
-                case 'terminal':
-                    await TerminalPage.load({ quiet: isBackground });
                     break;
                 case 'wechat':
                     await this.loadWeChat();

@@ -53,7 +53,12 @@ class HostMCPDispatcher:
                 result = binding.executor(name, arguments)
                 if not is_current(binding) or binding.handle.cancel_requested.is_set() or not self.authorize(context):
                     raise ExecutionError("cancelled", "Tool completed after its authorization or Session ended")
-            from app.history.image_reader import AttachmentImageResult
+            try:
+                from app.history.image_reader import AttachmentImageResult
+            except ImportError:
+                # Image dependencies are optional for a text-only deployment;
+                # a missing PIL must not turn every tool result into an error.
+                AttachmentImageResult = ()
             if isinstance(result, AttachmentImageResult):
                 header, data = result.image_url.split(',', 1)
                 mime = header.removeprefix('data:').removesuffix(';base64')

@@ -54,7 +54,7 @@ class ProfileCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_revision: int = Field(ge=0)
     id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,80}$")
-    engine: Literal["codex", "opencode"]
+    engine: Literal["codex", "opencode", "hermes"]
     model: str = Field(min_length=1, max_length=160)
     reasoning_effort: str = Field(default="high", max_length=30)
     account_key: str = Field(min_length=1, max_length=100)
@@ -71,7 +71,7 @@ class RoutePreview(BaseModel):
 class ConvertCard(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_digest: str
-    engine_policy: Literal["follow", "codex", "opencode"] = "follow"
+    engine_policy: Literal["follow", "codex", "opencode", "hermes"] = "follow"
 
 
 class ProbeRequest(BaseModel):
@@ -120,6 +120,13 @@ def deployment():
     return deployment_status(check_versions=True)
 
 
+@router.get("/workspace-exec")
+def workspace_exec():
+    """Workspace sandbox endpoint self-check (D12: SSH host / bwrap / mount)."""
+    from app.services.workspace_exec import self_check
+    return self_check()
+
+
 @router.get("/profiles/{profile_id}/skills")
 def profile_skills(profile_id: str):
     profile = get_execution_service().config.read()[1]["profiles"].get(profile_id)
@@ -131,6 +138,13 @@ def profile_skills(profile_id: str):
     if profile["engine"] == "opencode":
         return {"engine": "opencode", "supported": False, "skills": [],
                 "reason": "受管 OpenCode 禁用原生 Skills 自动加载；任务规则与工具由宿主提供"}
+    if profile["engine"] == "hermes":
+        from app.services.hermes_skill_service import HermesSkillService, HermesSkillError
+        try:
+            return {"engine": "hermes", "supported": True,
+                    **HermesSkillService().list_skills(profile_id)}
+        except HermesSkillError as exc:
+            raise HTTPException(503, str(exc)) from exc
     from app.services.codex_skill_service import get_codex_skill_service, CodexSkillError
     try:
         return {"engine": "codex", "supported": True,
@@ -192,7 +206,7 @@ def create_profile(request: ProfileCreate):
         "model": request.model, "reasoning_effort": request.reasoning_effort,
         "native_profile_id": request.native_profile_id or request.id,
         "runtime_options": {key: native.get(key) for key in ("fast_mode", "context_window", "supports_web_search", "supports_vision")} if request.engine == "codex" else {},
-        "channel": "chatgpt-headless" if request.engine == "opencode" else "codex",
+        "channel": {"opencode": "chatgpt-headless", "hermes": "hermes"}.get(request.engine, "codex"),
         "retiring": False, "revoked": False}
     try:
         revision = service.config.save(config, expected_revision=request.expected_revision)

@@ -12,8 +12,8 @@ on_exit() {
     exit "$code"
 }
 trap on_exit EXIT
-mode="${1:-codex}"
-case "$mode" in codex|opencode|file-tools) ;; *) echo 'Unknown setup component'; exit 2 ;; esac
+mode="${1:-file-tools}"
+case "$mode" in opencode|file-tools) ;; codex) echo 'Codex has been retired from this deployment (P8)'; exit 2 ;; *) echo 'Unknown setup component'; exit 2 ;; esac
 if [ "$(id -u)" = 0 ]; then
     echo 'Please initialize Ubuntu with a normal Linux user, then reopen the wizard.'
     exit 1
@@ -34,15 +34,6 @@ if [ "$mode" = opencode ]; then
     project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
     sudo apt-get install -y nodejs npm unzip build-essential bubblewrap
     python3 "$project_root/scripts/launcher/install_opencode.py"
-elif [ "$mode" = codex ]; then
-    # Do not replace a working installation or touch account/API configuration.
-    if ! command -v codex >/dev/null; then
-        installer="$(mktemp)"
-        curl --fail --location --retry 2 --connect-timeout 30 --max-time 300 \
-            https://chatgpt.com/codex/install.sh -o "$installer"
-        sh "$installer"
-    fi
-    codex --version
 else
     project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
     sudo apt-get install -y pandoc poppler-utils p7zip-full tesseract-ocr tesseract-ocr-chi-sim \

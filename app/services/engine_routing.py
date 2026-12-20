@@ -13,7 +13,7 @@ from app.services.execution_contracts import ExecutionError, RouteCandidate, Rou
 DEFAULT_CONFIG = {"default_engine": "codex", "defaults": {"codex": "", "opencode": ""},
                   "chats": {}, "profiles": {}, "routes": {}, "enabled": False}
 MODEL_PARAMETERS = ("reasoning_effort", "temperature", "max_tokens", "response_format")
-BACKGROUND_ENGINES = {"inherit", "codex", "opencode"}
+BACKGROUND_ENGINES = {"inherit", "codex", "opencode", "hermes"}
 
 
 def background_chat_engine(chat):
@@ -132,12 +132,12 @@ class EngineConfigService:
     def validate(config):
         if not isinstance(config, dict) or set(config) != set(DEFAULT_CONFIG):
             raise ValueError("Invalid engine configuration fields")
-        if config["default_engine"] not in {"codex", "opencode"} or not isinstance(config["enabled"], bool):
+        if config["default_engine"] not in {"codex", "opencode", "hermes"} or not isinstance(config["enabled"], bool):
             raise ValueError("Invalid default engine")
         for profile_id, profile in config["profiles"].items():
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", profile_id):
                 raise ValueError("Invalid Profile ID")
-            if profile.get("engine") not in {"codex", "opencode", "antigravity"}:
+            if profile.get("engine") not in {"codex", "opencode", "antigravity", "hermes"}:
                 raise ValueError("Invalid Profile engine")
             if profile.get("engine") == "codex" and profile.get("native_profile_id", profile_id) != profile_id:
                 raise ValueError("Codex Profile IDs must preserve the existing native ID")
@@ -186,12 +186,12 @@ class EngineConfigService:
                     raise ValueError("Custom connection belongs to OpenCode")
                 validate_connection(profile["connection"])
         for engine, profile_id in config["defaults"].items():
-            if engine not in {"codex", "opencode"}:
+            if engine not in {"codex", "opencode", "hermes"}:
                 raise ValueError("Invalid engine default")
             if profile_id and config["profiles"].get(profile_id, {}).get("engine") != engine:
                 raise ValueError("Default Profile does not belong to the selected engine")
         for chat_id, chat in config["chats"].items():
-            if chat.get("engine", "inherit") not in {"inherit", "codex", "opencode", "antigravity"}:
+            if chat.get("engine", "inherit") not in {"inherit", "codex", "opencode", "antigravity", "hermes"}:
                 raise ValueError("Invalid chat engine")
             if chat.get("background_engine", "inherit") not in BACKGROUND_ENGINES:
                 raise ValueError("Invalid background chat engine")
@@ -212,7 +212,7 @@ class EngineConfigService:
             if "antigravity" in route.get("profiles", {}):
                 from app.services.antigravity_profiles import PROFILE_PENDING
                 raise ValueError(PROFILE_PENDING)
-            if route.get("engine", "follow") not in {"follow", "codex", "opencode"}:
+            if route.get("engine", "follow") not in {"follow", "codex", "opencode", "hermes"}:
                 raise ValueError("Invalid route engine policy")
 
     def record_capability(self, candidate, capability, status, evidence):

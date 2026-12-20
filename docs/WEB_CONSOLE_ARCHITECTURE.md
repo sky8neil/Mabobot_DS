@@ -32,7 +32,7 @@ The [V2 directory](WEB_CONSOLE_V2.md) organizes the console around operator task
    and decision rules can be created inline with the same editor as the library.
 3. **AI and extensions** contains reply profiles and runtime sessions, task
    models and routing, creative services, and the plugin library and execution order.
-4. **Operations** contains usage and call diagnostics, logs, terminal and
+4. **Operations** contains usage and call diagnostics, logs and
    system settings including storage, updates and lifecycle operations.
 
 Plugin lifecycle controls and raw internal identifiers belong to an explicit
@@ -129,7 +129,7 @@ link clicks, and in-page navigation supports refresh and browser history.
 /ai/images                      /ai/creation
 /plugins                        /plugins/routes
 /usage                          /usage/calls
-/operations/logs                /terminal
+/operations/logs                /system
 /system                         /system/notifications  /system/tools
 /system/backups                 /system/storage        /system/info
 ```

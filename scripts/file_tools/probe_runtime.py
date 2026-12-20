@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,12 +56,30 @@ def _unique_paths(values: Iterable[Path]) -> list[Path]:
     return result
 
 
+def _node_version_key(path: Path) -> tuple[int, ...]:
+    numbers = re.findall(r"\d+", path.parent.name if path.name == "bin" else path.name)
+    return tuple(int(number) for number in numbers)
+
+
+def _hermes_node_dirs(home: Path) -> list[Path]:
+    """Hermes' bundled Node on Windows: %LOCALAPPDATA%\\hermes\\tools\\node-<ver>-win32-x64."""
+    roots = []
+    override = (os.getenv("HERMES_HOME") or "").strip()
+    if override:
+        roots.append(Path(override).expanduser())
+    if sys.platform == "win32":
+        local = (os.getenv("LOCALAPPDATA") or "").strip()
+        if local:
+            roots.append(Path(local) / "hermes")
+    roots.append(home / ".hermes")
+    found = [path for root in roots for path in (root / "tools").glob("node-*") if path.is_dir()]
+    return sorted(found, key=_node_version_key, reverse=True)
+
+
 def _candidate_path(home: Path) -> str:
     inherited = [Path(item) for item in os.environ.get("PATH", "").split(os.pathsep) if item]
 
-    def node_version_key(path: Path) -> tuple[int, ...]:
-        numbers = re.findall(r"\d+", path.parent.name)
-        return tuple(int(number) for number in numbers)
+    node_version_key = _node_version_key
 
     nvm_bins = sorted(
         (home / ".nvm/versions/node").glob("*/bin"),
@@ -72,6 +91,7 @@ def _candidate_path(home: Path) -> str:
         [
             home / ".local/bin",
             *nvm_bins,
+            *_hermes_node_dirs(home),
             home / ".hermes/node/bin",
             *native_inherited,
             Path("/usr/local/bin"),

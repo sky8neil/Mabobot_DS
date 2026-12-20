@@ -491,13 +491,18 @@ def save_base(request: BaseUpdate, db: Annotated[Session, Depends(get_db)]):
 @router.get("/base/source")
 def base_source(db: Annotated[Session, Depends(get_db)], chat_id: int | None = None):
     from app.services.codex_profile_service import get_codex_profile_service, CodexProfileError
-    service = get_codex_profile_service()
+    from app.models.assistant_policy import AssistantChatPolicy
     configured = ""
     if chat_id is not None:
-        from app.models.assistant_policy import AssistantChatPolicy
-        chat(db, chat_id)
+        from app.services.engine_permissions import selected_engine
+        user = chat(db, chat_id)
         policy = db.query(AssistantChatPolicy).filter(AssistantChatPolicy.user_id == chat_id).first()
         configured = policy.codex_profile_id if policy else ""
+        if selected_engine(user) == "hermes":
+            # Hermes Profiles only pick a model; there is no instruction file to read.
+            from app.services.hermes_base_source import hermes_base_source
+            return hermes_base_source(user)
+    service = get_codex_profile_service()
     try:
         profile_id = service.resolve_assistant_profile_id(configured)
         return service._run("read-base-instructions", {"name": profile_id})

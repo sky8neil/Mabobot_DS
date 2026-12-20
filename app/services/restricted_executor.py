@@ -44,28 +44,38 @@ class RestrictedExecutor:
         with network_context as network:
             return self._execute(argv, network)
 
+    def _execute_ssh(self, argv):
+        """Windows control plane: run the command on the host sandbox over SSH."""
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError
+        from app.services.opencode_process_bridge import ProcessBridge
+        from app.services.workspace_exec import exec_mode, executor_path, worker_command
+        if exec_mode() == "none":
+            raise ExecutionError("workspace_disabled", "本部署未启用 workspace 执行端")
+        transport = ProcessBridge(worker_command())
+        pool = ThreadPoolExecutor(1)
+        try:
+            future = pool.submit(transport.request, "workspace", {"workspace": executor_path(self.workspace),
+                "writable": self.writable, "public_network": self.public_network, "argv": argv, "timeout": self.timeout,
+                "max_workspace_bytes": self.max_workspace_bytes}, self.timeout + 15)
+            while True:
+                if self.cancelled():
+                    raise ExecutionError("cancelled", "Tool was cancelled")
+                try:
+                    return future.result(timeout=0.1)
+                except TimeoutError:
+                    continue
+        except ExecutionError as exc:
+            if exc.code == "interrupted_unknown":
+                raise ExecutionError("sandbox_unavailable",
+                    "workspace 执行端不可用（SSH 连通性 / 宿主机 bwrap / 挂载点）") from exc
+            raise
+        finally:
+            transport.close()
+            pool.shutdown(wait=True)
+
     def _execute(self, argv, network):
         if os.name == "nt":
-            from app.services.opencode_process_bridge import ProcessBridge
-            from app.services.opencode_wsl import worker_command
-            from app.services.file_tools_runtime import _as_wsl_path
-            from concurrent.futures import ThreadPoolExecutor, TimeoutError
-            transport = ProcessBridge(worker_command())
-            pool = ThreadPoolExecutor(1)
-            try:
-                future = pool.submit(transport.request, "workspace", {"workspace": _as_wsl_path(self.workspace),
-                    "writable": self.writable, "public_network": self.public_network, "argv": argv, "timeout": self.timeout,
-                    "max_workspace_bytes": self.max_workspace_bytes}, self.timeout + 15)
-                while True:
-                    if self.cancelled():
-                        raise ExecutionError("cancelled", "Tool was cancelled")
-                    try:
-                        return future.result(timeout=0.1)
-                    except TimeoutError:
-                        continue
-            finally:
-                transport.close()
-                pool.shutdown(wait=True)
+            return self._execute_ssh(argv)
         if os.name != "posix" or not shutil.which("bwrap"):
             raise ExecutionError("sandbox_unavailable", "The required OS isolation is unavailable")
         if self.cancelled():
@@ -93,14 +103,18 @@ class RestrictedExecutor:
                 stdout=out, stderr=err, stdin=subprocess.DEVNULL, close_fds=True,
                 start_new_session=True, env={"PATH": "/usr/bin:/bin"})
             deadline = time.monotonic() + self.timeout
+            next_size_check = time.monotonic() + 1.0
             try:
                 while process.poll() is None:
                     if self.cancelled():
                         raise ExecutionError("cancelled", "Tool was cancelled")
                     if time.monotonic() >= deadline:
                         raise ExecutionError("tool_timeout", "Tool exceeded its time limit")
-                    if self._size() > self.max_workspace_bytes:
-                        raise ExecutionError("workspace_quota", "Workspace quota exceeded")
+                    if time.monotonic() >= next_size_check:
+                        # cifs/SMB workspaces make _size() a network walk; 1 Hz is enough.
+                        next_size_check = time.monotonic() + 1.0
+                        if self._size() > self.max_workspace_bytes:
+                            raise ExecutionError("workspace_quota", "Workspace quota exceeded")
                     time.sleep(0.05)
                 out.seek(0)
                 err.seek(0)

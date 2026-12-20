@@ -83,13 +83,13 @@ async def list_jobs(recent_limit: int = Query(default=50, ge=0, le=200)):
                                  (row["run_id"],)).fetchone()
             jobs.append(project_run(dict(row), dict(attempt) if attempt else None))
         opencode_sessions = []
-        for session in db.execute("SELECT * FROM engine_sessions WHERE engine='opencode' AND purpose='foreground'"):
+        for session in db.execute("SELECT * FROM engine_sessions WHERE engine IN ('opencode','hermes') AND purpose='foreground'"):
             if not session["chat_id"]:
                 continue
             state = json.loads(session["state_json"])
             last = db.execute("SELECT * FROM engine_runs WHERE run_id=?", (state.get("last_completed_run", ""),)).fetchone()
             candidate = json.loads(last["route_json"])["candidates"][0] if last else {}
-            opencode_sessions.append({"engine": "opencode", "chat_id": session["chat_id"],
+            opencode_sessions.append({"engine": session["engine"], "chat_id": session["chat_id"],
                 "runtime_profile": session["profile_id"], "model": candidate.get("model", ""),
                 "thread_id": state.get("native_session_id", ""), "updated_at": state.get("reset_at") or (last["updated"] if last else 0),
                 "reset_pending": bool(state.get("reset_at")),
@@ -141,14 +141,31 @@ class OpenCodeSessionAction(BaseModel):
     profile_id: str = Field(min_length=1, max_length=200)
 
 
-def manage_session(body, *, delete):
+def manage_session(body, *, delete, engine='opencode'):
     try:
-        result = get_execution_service().store.manage_opencode_session(body.chat_id, body.profile_id, delete=delete)
+        result = get_execution_service().store.manage_opencode_session(
+            body.chat_id, body.profile_id, delete=delete, engine=engine)
     except KeyError:
-        raise HTTPException(status_code=404, detail='OpenCode 会话不存在或已删除')
+        raise HTTPException(status_code=404, detail='会话不存在或已删除')
     except ExecutionError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     return {'status': 'success', 'data': result}
+
+
+def manage_hermes_session(body, *, delete):
+    """Reset host session state and drop the Hermes-side transcript too."""
+    service = get_execution_service()
+    state = service.store.load_session(body.chat_id, 'hermes', body.profile_id) or {}
+    result = manage_session(body, delete=delete, engine='hermes')
+    session_id = state.get('native_session_id')
+    removed = False
+    if session_id:
+        from app.services.hermes_client import HermesClient
+        try:
+            removed = HermesClient().delete_session(session_id)
+        except Exception:
+            removed = False
+    return {'status': 'success', 'data': {**result['data'], 'native_session_deleted': removed}}
 
 
 @router.post('/sessions/opencode/reset')
@@ -159,3 +176,13 @@ def reset_opencode_session(body: OpenCodeSessionAction):
 @router.post('/sessions/opencode/delete')
 def delete_opencode_session(body: OpenCodeSessionAction):
     return manage_session(body, delete=True)
+
+
+@router.post('/sessions/hermes/reset')
+def reset_hermes_session(body: OpenCodeSessionAction):
+    return manage_hermes_session(body, delete=False)
+
+
+@router.post('/sessions/hermes/delete')
+def delete_hermes_session(body: OpenCodeSessionAction):
+    return manage_hermes_session(body, delete=True)

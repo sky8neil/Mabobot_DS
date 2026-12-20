@@ -75,7 +75,7 @@ AI 助手可在群聊回复时自主选择需要提醒的成员，调用 `wechat
 
 在“创作服务 → 图片生成”管理图片 API 渠道、模型与备用顺序，支持聊天及插件分别设置、参考图编辑、动图合成，以及已生成图片的继续编辑和恢复重发。升级后默认继续使用 Codex 内置生图；API 渠道需自行配置并启用。详见[图片生成](docs/IMAGE_GENERATION.md)。
 
-在“运维管理 → 终端”页面选择引擎及项目的 Codex / OpenCode Profile，可直接操作项目目录中的原生 CLI，支持 Codex 完整访问、多个会话、刷新后重连及 Tailscale Serve 远程访问。运行环境使用 Linux／WSL，需要 ttyd 1.7.0 或更新版本及 tmux。详见[终端接入](docs/TERMINAL.md)。
+~~在“运维管理 → 终端”页面选择引擎及项目的 Codex / OpenCode Profile，可直接操作项目目录中的原生 CLI，支持 Codex 完整访问、多个会话、刷新后重连及 Tailscale Serve 远程访问。~~ **终端页（ttyd + tmux）与 Codex 完整访问已于 2026-12-19 退役（Q2 / D3）：Win11 无 WSL，ttyd/tmux 也不可用。** 见[终端接入](docs/TERMINAL.md)。
 
 Codex / OpenCode 的独立安装、模型验证、任务路由和备份迁移见 [AI 引擎配置与迁移](docs/AI_ENGINES.md)。新路由需显式启用，已有 Codex 配置可继续使用。
 
@@ -125,7 +125,7 @@ scripts/           安装、运维与文件工具
 
 - [内置图片与引用视频出处检索（Google Lens）](docs/google_lens.md)
 - [图片生成、编辑与资产恢复](docs/IMAGE_GENERATION.md)
-- [本机 Codex 终端接入](docs/TERMINAL.md)
+- [本机终端接入（已退役）](docs/TERMINAL.md)
 - [插件开发规范（Manifest / Runtime API v2）](app/plugins/README.md)
 - [每聊天插件配置与模板开发指南](docs/PLUGIN_CHAT_CONFIGURATION.md)
 - [翻译助手配置说明](docs/TRANSLATION_CHAT_CONFIG_UPGRADE.md)

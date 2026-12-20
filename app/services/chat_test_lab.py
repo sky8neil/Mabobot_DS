@@ -578,7 +578,11 @@ class ChatTestLab:
         with self.lock:
             if len(self.sessions)>=4:raise ValueError('最多保留4个测试会话，请先删除不需要的会话')
             root=Path(os.getenv('CHAT_TEST_LAB_ROOT','data/chat_test_lab')).resolve()/uuid.uuid4().hex
-            session=LabSession(root,prepared,source_store,variant,online,recent_reader,listener_bus)
+            session_class=LabSession
+            if prepared.get('engine')=='hermes':
+                from app.services.chat_test_lab_hermes import HermesLabSession
+                session_class=HermesLabSession
+            session=session_class(root,prepared,source_store,variant,online,recent_reader,listener_bus)
             self.sessions[session.id]=session
             self.pool.submit(session.initialize)
             return session.public()

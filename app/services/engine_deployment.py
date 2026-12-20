@@ -13,18 +13,23 @@ import subprocess
 
 from app.services.execution_contracts import ExecutionError
 
-ENGINES = frozenset({"codex", "opencode", "antigravity"})
+ENGINES = frozenset({"opencode", "antigravity", "hermes"})
+# P8: the Codex engine is retired.  Requests that still carry it fail closed
+# instead of falling through to a silently ignored engine.
+RETIRED_ENGINES = frozenset({"codex"})
 
 
 def enabled_engines():
-    raw = os.getenv("MABOBOT_ENABLED_ENGINES", "codex,opencode")
+    raw = os.getenv("MABOBOT_ENABLED_ENGINES", "hermes")
     values = frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
     if not values <= ENGINES:
-        raise ExecutionError("deployment_invalid", "MABOBOT_ENABLED_ENGINES accepts codex,opencode,antigravity only")
+        raise ExecutionError("deployment_invalid", "MABOBOT_ENABLED_ENGINES accepts opencode,antigravity,hermes only")
     return values
 
 
 def require_engine(engine):
+    if engine in RETIRED_ENGINES:
+        raise ExecutionError("engine_retired", f"{engine} has been retired from this deployment")
     if engine in ENGINES and engine not in enabled_engines():
         raise ExecutionError("engine_disabled", f"{engine} is not enabled in this deployment", retryable=True)
 
@@ -53,22 +58,22 @@ def inspect_engine(engine, *, check_version=False):
     if engine == "antigravity":
         from app.services.antigravity_profiles import inspection
         return {**result, **inspection(check_version=check_version)}
+    if engine == "hermes":
+        # Hermes runs as a separate gateway service; reachability is the probe.
+        from app.services.hermes_client import HermesClient
+        try:
+            health = HermesClient(timeout=5.0).health()
+        except Exception:
+            return {**result, "installed": False, "status": "unavailable", "runtime": "gateway"}
+        return {**result, "installed": True, "status": "ready", "runtime": "gateway",
+                "version": str(health.get("version") or "")}
     if engine == "opencode":
         from app.services.opencode_wsl import use_wsl
         if use_wsl():
             from app.services.opencode_installation import status
             return {**result, **status(force=check_version), "enabled": True, "update_policy": "pinned_manual"}
-    configured = (os.getenv("OPENCODE_BIN", "opencode") if engine == "opencode"
-                  else os.getenv("CODEX_PROXY_BIN") or os.getenv("CODEX_BIN", "codex"))
-    if engine == "codex" and os.name == "nt" and os.getenv("CODEX_PROXY_USE_WSL", "true").lower() not in {"0", "false", "off", "no"}:
-        # Reuse the existing bounded WSL probe; never try a Linux binary on Windows.
-        from app.services.file_tools_runtime import get_file_tools_runtime
-        native = get_file_tools_runtime()
-        result.update(installed=bool(native.get("codex", {}).get("available")), runtime="wsl")
-        result["status"] = "installed" if result["installed"] else "missing"
-        result["version"] = native.get("codex", {}).get("version")
-        return result
-    binary = shutil.which(configured)
+    configured = os.getenv("OPENCODE_BIN", "opencode") if engine == "opencode" else ""
+    binary = shutil.which(configured) if configured else None
     if engine == "opencode" and not binary and configured == "opencode":
         from app.services.opencode_installation import status
         native = status(force=check_version)

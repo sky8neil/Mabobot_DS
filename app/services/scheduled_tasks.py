@@ -320,7 +320,7 @@ class ScheduledTaskService:
                 raise ScheduleError(f"{key} 必须在 {low} 到 {high} 之间")
         if not isinstance(item["profile_id"], str) or len(item["profile_id"]) > 128:
             raise ScheduleError("无效的 Profile")
-        if item.get("engine", "follow") not in {"follow", "codex", "opencode"}:
+        if item.get("engine", "follow") not in {"follow", "codex", "opencode", "hermes"}:
             raise ScheduleError("无效的执行引擎")
         if not isinstance(item.get("engine_profile_id", ""), str) or len(item.get("engine_profile_id", "")) > 80:
             raise ScheduleError("无效的引擎 Profile")

@@ -91,8 +91,13 @@ window.SetupWizardUI = (() => {
         const running = operation.status === 'running';
         const waiting = state.checking || running || busy;
         const wsl = checks.wsl || {};
+        const hermes = checks.hermes;
+        const runtime = hermes || checks.codex || {};
         let action = 'codex', label = '准备 Codex', help = '将打开 Linux 安装窗口。需要时输入 Linux 密码，完成后回到这里。';
-        if (wsl.state === 'missing') {
+        if (hermes) {
+            action = 'hermes'; label = '安装 Hermes';
+            help = '将打开 PowerShell 窗口按官方安装脚本安装 Hermes（原生运行，无需 WSL）；完成后回到这里重新检测。';
+        } else if (wsl.state === 'missing') {
             action = 'wsl'; label = '安装 WSL 与 Ubuntu';
             help = 'Windows 可能请求管理员权限。安装后若要求重启，请保存工作、重启，再双击 START.bat 继续。';
         } else if (['initialize', 'error'].includes(wsl.state)) {
@@ -100,14 +105,14 @@ window.SetupWizardUI = (() => {
             help = '在打开的窗口创建 Linux 用户名和密码；完成后输入 exit 返回。若仍以 root 运行，请按安装帮助设置默认用户。';
         }
         const runtimeButton = $('setupRuntimeAction');
-        document.querySelector('.setup-card-actions [data-setup-link]').dataset.setupLink = checks.use_wsl === false ? 'codex_help' : 'wsl_help';
+        document.querySelector('.setup-card-actions [data-setup-link]').dataset.setupLink = hermes ? 'engines' : checks.use_wsl === false ? 'codex_help' : 'wsl_help';
         runtimeButton.dataset.setupInstall = action;
-        runtimeButton.textContent = checks.codex?.disabled ? '此部署无需 Codex' : checks.codex?.ready ? '运行环境已找到' : label;
-        runtimeButton.disabled = Boolean(checks.codex?.disabled) || waiting || !wsl.state || Boolean(checks.codex?.ready) || checks.use_wsl === false;
-        $('setupRuntimeDetail').textContent = state.checking ? '正在检查运行环境，请稍候…' : [wsl.detail, checks.codex?.detail].filter(Boolean).join(' · ') || '点击重新检测，检查运行环境。';
-        $('setupRuntimeHelp').textContent = checks.codex?.disabled ? '请使用宿主部署工具安装固定版本，再到引擎中心登录 OpenCode。' : checks.codex?.ready ? '已有 Codex 可继续使用；接下来配置模型账号或接口。' : checks.use_wsl === false ? '当前使用本机 Codex。请按官方安装帮助准备 CLI，已有配置不会被向导改写。' : help;
-        $('setupCodexBadge').textContent = checks.codex?.ready ? '已找到' : state.checking ? '检测中' : '待准备';
-        $('setupCodexBadge').classList.toggle('is-ready', Boolean(checks.codex?.ready));
+        runtimeButton.textContent = hermes ? (runtime.ready ? 'Hermes Gateway 已就绪' : label) : checks.codex?.disabled ? '此部署无需 Codex' : checks.codex?.ready ? '运行环境已找到' : label;
+        runtimeButton.disabled = hermes ? (waiting || Boolean(runtime.ready)) : Boolean(checks.codex?.disabled) || waiting || !wsl.state || Boolean(checks.codex?.ready) || checks.use_wsl === false;
+        $('setupRuntimeDetail').textContent = state.checking ? '正在检查运行环境，请稍候…' : [hermes ? '' : wsl.detail, runtime.detail].filter(Boolean).join(' · ') || '点击重新检测，检查运行环境。';
+        $('setupRuntimeHelp').textContent = hermes ? (runtime.ready ? 'Hermes 网关已响应；请在引擎中心配置模型 Profile。' : 'Hermes 原生运行在 Windows；装好后按部署文档写入 config.yaml 并启动 Hermes Gateway。') : checks.codex?.disabled ? '请使用宿主部署工具安装固定版本，再到引擎中心登录 OpenCode。' : checks.codex?.ready ? '已有 Codex 可继续使用；接下来配置模型账号或接口。' : checks.use_wsl === false ? '当前使用本机 Codex。请按官方安装帮助准备 CLI，已有配置不会被向导改写。' : help;
+        $('setupCodexBadge').textContent = runtime.ready ? '已找到' : state.checking ? '检测中' : '待准备';
+        $('setupCodexBadge').classList.toggle('is-ready', Boolean(runtime.ready));
         $('setupProfileDot').className = 'presence-dot ' + (checks.profile?.ready ? 'running' : 'starting');
         $('setupProfileDetail').textContent = checks.profile?.detail || '配置完成后，返回这里重新检测。';
         all('[data-setup-install]').forEach(button => {
@@ -130,7 +135,7 @@ window.SetupWizardUI = (() => {
         all('[data-requires-cli]').forEach(button => { button.disabled = !checks.codex?.ready; });
         const items = [
             ['基础环境', (data.environment || []).filter(c => ['python', 'dependencies'].includes(c.key)).every(c => c.ready), 'Python 与项目依赖'],
-            ['Codex', checks.codex?.ready, checks.codex?.detail],
+            ...(checks.hermes ? [['Hermes', checks.hermes?.ready, checks.hermes?.detail]] : [['Codex', checks.codex?.ready, checks.codex?.detail]]),
             ['OpenCode（可选）', checks.opencode?.ready, checks.opencode?.detail],
             ['默认模型', checks.profile?.ready, checks.profile?.detail],
             ['浏览器', checks.browser?.ready, checks.browser?.detail],

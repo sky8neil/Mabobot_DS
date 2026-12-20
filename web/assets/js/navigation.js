@@ -3,7 +3,7 @@ const ConsoleNav = {
     groups: [
         ['工作台', ['dashboard', 'users', 'roles', 'schedules']],
         ['AI 与扩展', ['codex', 'llm', 'media', 'plugins']],
-        ['运维管理', ['usage', 'logs', 'terminal', 'settings']]
+        ['运维管理', ['usage', 'logs', 'settings']]
     ],
     pages: {
         dashboard: ['概览', 'grid', '微信连接、待处理事项和今日动态'],
@@ -16,7 +16,6 @@ const ConsoleNav = {
         plugins: ['功能插件', 'puzzle', '管理插件默认设置与消息处理顺序'],
         usage: ['用量与调用', 'bar-chart', '查看模型消耗、费用和请求详情'],
         logs: ['运行日志', 'activity', '按服务、时间和关键词排查异常'],
-        terminal: ['终端', 'terminal', '管理本机终端会话'],
         settings: ['系统设置', 'sliders', '管理本机服务、环境与数据']
     },
     // Page, panel id, title, icon, address, search terms.
@@ -209,7 +208,7 @@ const ConsoleNav = {
         document.getElementById('openFinder').addEventListener('click', open);
         document.addEventListener('keydown', event => {
             if (event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return;
-            if (document.querySelector('.modal.show') || event.target.closest('#terminalRoot')) return;
+            if (document.querySelector('.modal.show')) return;
             event.preventDefault();
             if (dialog.open) dialog.close();
             else open();

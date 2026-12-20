@@ -121,6 +121,37 @@ const CodexCenter = {
             </article>`;
         const cards = profiles.map(profile => {
             const selected = profile.name === data.default_profile_id;
+            if (profile.engine === 'hermes') {
+                // Hermes Profile 由 gateway 托管：没有 API Key / 登录 / 本机登录同步，
+                // 只保留「Skills」与「设为默认」——不再渲染 Codex 的凭据操作按钮。
+                const ready = profile.available !== false;
+                const transport = profile.provider_name || 'Hermes gateway';
+                return `
+                    <article class="codex-profile-card ${selected ? 'selected' : ''} ${ready ? '' : 'not-ready'}" ${selected ? 'aria-current="true"' : ''}>
+                        <header class="codex-profile-card-head">
+                            <div class="codex-profile-card-identity">
+                                <strong title="${this.escape(profile.name)}">${this.escape(profile.name)}</strong>
+                                <span class="codex-profile-kind">Hermes</span>
+                            </div>
+                            <div class="codex-profile-card-statuses">
+                                ${selected ? '<span class="codex-profile-status selected">默认</span>' : ''}
+                                <span class="codex-profile-status ${ready ? 'ready' : 'warning'}">${ready ? '可用' : '待检查'}</span>
+                            </div>
+                        </header>
+                        <div class="codex-profile-card-model" title="${this.escape(profile.model)}">${this.escape(profile.model)}</div>
+                        <div class="codex-profile-card-meta" aria-label="Profile 配置摘要">
+                            <span><b>推理</b>${this.escape(profile.reasoning_effort && profile.reasoning_effort !== 'inherit' ? profile.reasoning_effort : '默认')}</span>
+                            <span><b>运行时</b>${this.escape(transport)}</span>
+                        </div>
+                        <footer class="codex-profile-card-actions">
+                            <span class="codex-profile-card-source" title="${this.escape(transport)}">由 Hermes gateway 托管</span>
+                            <div>
+                                <button class="btn btn-sm btn-outline-secondary" type="button" data-profile-skills="${this.escape(profile.name)}" title="管理此 Profile 的 Skills"><i class="bi bi-tools me-1"></i>Skills</button>
+                                ${selected ? '' : `<button class="btn btn-sm btn-outline-primary" type="button" data-default-profile="${this.escape(profile.name)}" ${ready ? '' : 'disabled'}>设为默认</button>`}
+                            </div>
+                        </footer>
+                    </article>`;
+            }
             if (profile.engine === 'antigravity') {
                 const runtime = profile.runtime === 'wsl' ? 'WSL2' : 'Linux';
                 const ready = Boolean(profile.available);
@@ -198,7 +229,12 @@ const CodexCenter = {
         }).join('');
         const headActions = document.getElementById('codexProfilesHeadActions');
         if (headActions) {
-            headActions.innerHTML = `<button class="codex-profile-add" type="button" onclick="CodexCenter.openProfileModal()"><i class="bi bi-plus-lg"></i><span>新建 Profile</span></button>`;
+            // Codex / OpenCode / Antigravity 都已退役或未启用时，不提供「新建 Profile」入口
+            // （那是 Codex 凭据表单；Hermes Profile 由 hermes gateway 管理）。
+            const creatable = (this.enabledEngines || []).some(engine => engine !== 'hermes');
+            headActions.innerHTML = creatable
+                ? `<button class="codex-profile-add" type="button" onclick="CodexCenter.openProfileModal()"><i class="bi bi-plus-lg"></i><span>新建 Profile</span></button>`
+                : '';
         }
         container.innerHTML = setupCard + cards;
         container.querySelectorAll('[data-default-profile]').forEach(button => {
@@ -304,13 +340,18 @@ const CodexCenter = {
 
     syncProfileEngineOptions({ includeAntigravity = false } = {}) {
         const select = document.getElementById('aiProfileEngine');
-        const option = select?.querySelector('option[value="antigravity"]');
-        if (!option) return;
-        const visible = includeAntigravity || this.enabledEngines.includes('antigravity');
-        option.hidden = !visible;
-        option.disabled = !visible;
-        if (!visible && select.value === 'antigravity') {
-            select.value = 'codex';
+        if (!select) return;
+        const enabled = new Set(this.enabledEngines || []);
+        if (includeAntigravity) enabled.add('antigravity');
+        for (const option of select.options) {
+            if (option.value === 'hermes') continue;
+            const visible = enabled.has(option.value);
+            option.hidden = !visible;
+            option.disabled = !visible;
+        }
+        if (select.selectedOptions[0]?.disabled) {
+            const fallback = [...select.options].find(option => !option.disabled);
+            if (fallback) select.value = fallback.value;
         }
     },
 

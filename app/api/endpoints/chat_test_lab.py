@@ -54,8 +54,9 @@ def create(request: CreateTest, db: Annotated[Session,Depends(get_db)]):
     from app.api.endpoints.assistant_prompts import chat
     from app.services.engine_permissions import selected_engine
     user=chat(db,preview.chat_id)
-    if selected_engine(user)!='codex':
-        raise HTTPException(422,'此聊天使用 OpenCode，目前工具测试会话仅接入 Codex')
+    engine=selected_engine(user)
+    if engine not in ('codex','hermes'):
+        raise HTTPException(422,'此聊天使用的引擎尚未接入测试台（当前支持 Codex 与 Hermes）')
     prepared=prepare_comparison(preview,db)
     handler=get_assistant_handler()
     if not handler:raise HTTPException(409,'助手尚未运行')

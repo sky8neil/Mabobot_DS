@@ -30,11 +30,11 @@ Mabobot 默认只监听 `127.0.0.1:8888`。每台运行 Mabobot 的机器各自�
 
 多台机器重复以上步骤即可。每个节点都有自己的 MagicDNS/HTTPS 地址，因此不需要在 Mabobot 中维护机器清单或路由表。
 
-## 远程使用终端
+## 远程使用终端（已退役）
 
-现有 Serve 入口同时支持 [Codex 终端](TERMINAL.md)，无需另开终端端口。在远程设备打开控制台后，选择侧栏用量统计下方的“终端”；也可以直接打开 `https://<机器名>.<tailnet>.ts.net/terminal` 或 `http://<机器名>:8888/terminal`。
+~~现有 Serve 入口同时支持 [Codex 终端](TERMINAL.md)，无需另开终端端口。在远程设备打开控制台后，选择侧栏用量统计下方的“终端”；也可以直接打开 `https://<机器名>.<tailnet>.ts.net/terminal` 或 `http://<机器名>:8888/terminal`。~~
 
-终端自动核对本节点实际生效、指向当前 Web 端口的 Serve 配置，HTTP 与 HTTPS 入口均可使用，WebSocket 连接沿用同一入口。终端的 Profile、工作目录和命令实际运行在该节点上；关闭远程浏览器不会结束会话，重新打开页面可继续连接。
+**2026-12-19 起终端页与 `/api/terminal/*` 已删除（Q2 / D3），`/terminal` 不再存在。** Serve 入口继续服务控制台其余页面；控制台来源校验与 Serve 路由探测仍在 `app/services/terminal_access.py`。
 
 ## 日常检查
 

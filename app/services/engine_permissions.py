@@ -16,6 +16,11 @@ def host_tool_support():
         browser=browser, reason='由宿主搜索、浏览器和隔离工作区执行；不依赖 Codex 运行时。工具调用时校验权限和运行环境。')
 
 
+# P8: Codex is retired; any unresolvable engine selection falls back to the
+# deployment default instead of the dead engine.
+FALLBACK_ENGINE = 'hermes'
+
+
 def selected_engine(user):
     """Console capability display follows the same engine/Profile selection."""
     from app.services.execution_store import execution_db_path
@@ -24,19 +29,19 @@ def selected_engine(user):
     import sqlite3
     path = Path(execution_db_path())
     if not path.exists():
-        return 'codex'
+        return FALLBACK_ENGINE
     try:
         with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) as db:
             row = db.execute('SELECT config_json FROM engine_config_versions ORDER BY revision DESC LIMIT 1').fetchone()
     except sqlite3.OperationalError:
-        return 'codex'
+        return FALLBACK_ENGINE
     config = json.loads(row[0]) if row else {}
     if not config.get('enabled'):
-        return 'codex'
+        return FALLBACK_ENGINE
     profile_id = user.assistant_policy.codex_profile_id if user is not None and user.assistant_policy else ''
     profile = config.get('profiles', {}).get(profile_id)
     if profile:
         return profile['engine']
     chat = config.get('chats', {}).get('wechat:' + str(user.id) if user is not None else '', {})
     engine = chat.get('engine', 'inherit')
-    return config.get('default_engine', 'codex') if engine in {'inherit', 'follow'} else engine
+    return config.get('default_engine', FALLBACK_ENGINE) if engine in {'inherit', 'follow'} else engine

@@ -96,7 +96,7 @@ class RouteCandidate:
     profile_config_json: str = "{}"
 
     def __post_init__(self):
-        if self.engine not in {"codex", "opencode", "antigravity", "api"}:
+        if self.engine not in {"codex", "opencode", "antigravity", "api", "hermes"}:
             raise ValueError("Unknown execution engine")
         if not all((self.card_id, self.model, self.generation, self.account_key)):
             raise ValueError("Incomplete route candidate")

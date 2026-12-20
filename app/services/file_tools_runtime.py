@@ -36,6 +36,12 @@ def _default_use_wsl() -> bool:
     return os.name == "nt" and value not in {"0", "false", "no", "off"}
 
 
+def _as_executor_path(path: Path | str) -> str:
+    """Path handed to the workspace sandbox endpoint (D12: host mount, not /mnt/c)."""
+    from app.services.workspace_exec import executor_path
+    return executor_path(path)
+
+
 def _as_wsl_path(path: Path | str) -> str:
     value = str(path)
     if os.name != "nt":

@@ -522,7 +522,7 @@ class ModelConfig(BaseModel):
     """模型配置"""
     model: str
     kind: Optional[Literal["subscription", "api"]] = None
-    engine_policy: Optional[Literal["follow", "codex", "opencode"]] = None
+    engine_policy: Optional[Literal["follow", "codex", "opencode", "hermes"]] = None
     reasoning_effort: Optional[str] = None
     api_key: Optional[str] = None
     api_base: Optional[str] = None

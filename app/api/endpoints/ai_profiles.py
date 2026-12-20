@@ -175,6 +175,84 @@ async def delete_codex(profile_id: str):
     return result
 
 
+class HermesProfile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+    model: str = Field(min_length=1, max_length=160)
+    reasoning_effort: str = Field(default="high", pattern=r"^[A-Za-z0-9_-]{1,40}$")
+    provider_name: str = Field(default="", max_length=100)
+    base_url: str = Field(default="", max_length=1000)
+    context_window: int | None = Field(default=None, ge=4096, le=10_000_000)
+
+
+def save_hermes(request, *, editing=False):
+    """A Hermes Profile only selects the model the gateway should use.
+
+    Endpoint, credentials and the provider definition stay in the Hermes
+    gateway's own config.yaml; no secret is stored in the Mabobot config.
+    """
+    from app.services.execution_contracts import digest
+    service = get_execution_service()
+    revision, config = service.config.read()
+    previous = config["profiles"].get(request.name)
+    if editing:
+        if not previous or previous["engine"] != "hermes" or previous.get("retiring") or previous.get("revoked"):
+            raise HTTPException(404, "Hermes Profile 不存在或已停用")
+    elif previous:
+        raise HTTPException(409, "Profile 名称已存在")
+    binding = (previous or {}).get("auth_binding_generation") or uuid.uuid4().hex
+    base_url = request.base_url.strip().rstrip("/")
+    model = request.model.strip()
+    if any(c in model for c in '{}\r\n\x00'):
+        raise HTTPException(400, "模型 ID 包含无效字符")
+    profile = {**(previous or {}), "engine": "hermes", "generation": uuid.uuid4().hex,
+        "auth_binding_generation": binding, "auth_ref": "hermes:" + request.name + ":" + binding,
+        "account_key": "hermes:" + (digest(base_url)[:16] if base_url else "local"),
+        "model": model, "reasoning_effort": request.reasoning_effort,
+        "native_profile_id": request.name, "channel": "hermes", "retiring": False, "revoked": False,
+        "runtime_options": {"provider_name": request.provider_name.strip(), "base_url": base_url,
+                            "context_window": request.context_window or 0}}
+    config["profiles"][request.name] = profile
+    try:
+        service.config.save(config, expected_revision=revision)
+    except (ValueError, ExecutionError) as exc:
+        raise error(exc) from exc
+    return {"profile": {"name": request.name, "engine": "hermes", "model": model},
+            "requires_login": False, "requires_verification": True}
+
+
+@router.post("/hermes")
+def create_hermes(request: HermesProfile):
+    return save_hermes(request)
+
+
+@router.patch("/hermes/{profile_id}")
+def update_hermes(profile_id: str, request: HermesProfile):
+    if request.name != profile_id:
+        raise HTTPException(400, "Profile 名称不能修改")
+    return save_hermes(request, editing=True)
+
+
+@router.delete("/hermes/{profile_id}")
+def retire_hermes(profile_id: str):
+    service = get_execution_service()
+    revision, config = service.config.read()
+    profile = config["profiles"].get(profile_id)
+    if not profile or profile["engine"] != "hermes":
+        raise HTTPException(404, "Hermes Profile 不存在")
+    if config["default_engine"] == "hermes" and config["defaults"].get("hermes") == profile_id:
+        raise HTTPException(409, "请先选择其他默认 Profile，再停用此 Profile")
+    profile["retiring"] = True
+    if config["defaults"].get("hermes") == profile_id:
+        config["defaults"]["hermes"] = ""
+    try:
+        service.config.save(config, expected_revision=revision)
+    except (ValueError, ExecutionError) as exc:
+        raise error(exc) from exc
+    service.registry.retire("hermes", profile_id)
+    return {"retiring": True}
+
+
 @router.patch("/opencode/{profile_id}")
 def update_opencode(profile_id: str, request: OpenCodeProfile):
     if request.name != profile_id:

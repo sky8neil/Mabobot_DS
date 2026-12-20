@@ -128,7 +128,8 @@ class SystemToolService:
         )
         from app.services.engine_deployment import enabled_engines
         if "codex" not in enabled_engines():
-            card.update(health="disabled", health_label="未启用", message="此部署未启用 Codex")
+            card.update(health="disabled", health_label="已退役",
+                        message="Codex 引擎已退役（P8）：工具与运行面不再提供")
             return card
         try:
             from app.services.codex_upgrade_service import get_codex_upgrade_service
@@ -569,6 +570,18 @@ with sync_playwright() as p:
                 with self._cache_lock:
                     self._environment_cache[normalized] = (time.monotonic(), deepcopy(card))
             return card
+        if normalized == "hermes":
+            from app.services.engine_deployment import inspect_engine
+            state = inspect_engine("hermes", check_version=force)
+            card = self._base_card("hermes", "Hermes", "独立 gateway 服务；宿主工具经 mabobot MCP 接入",
+                                   category="maintenance", icon="bi-terminal")
+            labels = {"ready": "已就绪", "unavailable": "网关不可达", "disabled": "未启用"}
+            card.update(health=state["status"], health_label=labels.get(state["status"], "待检查"),
+                        installed_version=state.get("version"),
+                        message="Hermes gateway 需在本机运行（默认 127.0.0.1:8642）",
+                        details=state, managed=False, source_label="Hermes gateway")
+            card["actions"]["check"] = state["enabled"]
+            return card
         if normalized == "opencode":
             from app.services.engine_deployment import inspect_engine
             state = inspect_engine("opencode", check_version=force)
@@ -597,11 +610,12 @@ with sync_playwright() as p:
         from app.services.engine_deployment import enabled_engines
 
         tools = [
-            self.tool_card("codex"),
             self.tool_card("opencode", force=force_environment),
         ]
         if "antigravity" in enabled_engines():
             tools.append(self.tool_card("antigravity", force=force_environment))
+        if "hermes" in enabled_engines():
+            tools.append(self.tool_card("hermes", force=force_environment))
         tools.extend([
             self.tool_card("litellm"),
             self.tool_card("yt-dlp"),
@@ -623,7 +637,7 @@ with sync_playwright() as p:
     def check_tool(self, tool_id: str) -> Dict[str, Any]:
         normalized = str(tool_id or "").strip().lower()
         from app.services.engine_deployment import enabled_engines
-        if normalized in {"opencode", "antigravity"} or (normalized == "codex" and "codex" not in enabled_engines()):
+        if normalized in {"opencode", "antigravity", "hermes"} or (normalized == "codex" and "codex" not in enabled_engines()):
             return self.tool_card(normalized, force=True)
         if normalized == "codex":
             from app.services.codex_upgrade_service import get_codex_upgrade_service

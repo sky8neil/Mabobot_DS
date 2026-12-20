@@ -73,6 +73,11 @@ def _chat_id(value):
 
 def authorize_context(context):
     from app.models.user_permission import WeChatUser, UserPermission
+    if context.source_kind == "lab":
+        # Chat test-lab turns: the host-side lab session issued the per-turn
+        # MCP token and owns the tool executor, and a lab run never owns a
+        # delivery.  Nothing here grants production chat authority.
+        return context.component == "chat_test_lab" and context.authorization_ref.startswith("lab:")
     if context.source_kind == "system":
         # Only an explicitly admitted console probe is a chatless system job.
         if context.component != "engine_probe" or context.actor_id != "administrator" or not context.authorization_ref.startswith("engine-probe:"):

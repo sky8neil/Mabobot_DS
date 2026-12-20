@@ -4206,6 +4206,10 @@ const LLMManager = {
         const fileToolsReady = fileTools.status === 'ready';
         const codexRuntimePath = String(fileTools.codex?.path || fileTools.codex?.configured || '-');
         const codexCandidates = Array.isArray(fileTools.codex_candidates) ? fileTools.codex_candidates : [];
+        const engineLabels = { codex: 'Codex', opencode: 'OpenCode', hermes: 'Hermes', antigravity: 'Antigravity' };
+        const defaultEngineLabel = engineLabels[runtime.default_engine] || runtime.default_engine || 'Codex';
+        const runtimeErrorNotice = runtimeError
+            && !(runtime.ai_center && ['opencode', 'hermes', 'antigravity'].includes(runtime.default_engine));
         const codexCandidatePaths = [...new Set(
             [codexRuntimePath, ...codexCandidates.map(item => String(item?.path || ''))]
                 .filter(path => path && path !== '-'),
@@ -4411,10 +4415,10 @@ const LLMManager = {
                 <div class="codex-runtime-strip">
                     <div class="codex-runtime-identity">
                         <span class="codex-runtime-dot ${dotClass}"></span>
-                        <div><strong title="${this.escapeHtml(runtimeError)}">${runtime.ai_center ? (active.length ? 'AI 任务运行中' : 'AI 运行中心') : maintenance ? '运行环境维护中' : serverRunning ? 'Codex 正常运行' : 'Codex 未就绪'}</strong>${runtimeError && !(runtime.ai_center && runtime.default_engine === 'opencode') ? `<small>Codex：${this.escapeHtml(runtimeError)}</small>` : ''}</div>
+                        <div><strong title="${this.escapeHtml(runtimeError)}">${runtime.ai_center ? (active.length ? 'AI 任务运行中' : 'AI 运行中心') : maintenance ? '运行环境维护中' : serverRunning ? 'Codex 正常运行' : 'Codex 未就绪'}</strong>${runtimeErrorNotice ? `<small>${defaultEngineLabel}：${this.escapeHtml(runtimeError)}</small>` : ''}</div>
                     </div>
                     <div class="codex-runtime-facts">
-                        ${runtime.ai_center ? `<span>默认引擎 <strong>${runtime.default_engine === 'opencode' ? 'OpenCode' : 'Codex'}</strong></span>` : ''}${runtimeActivityHtml}
+                        ${runtime.ai_center ? `<span>默认引擎 <strong>${defaultEngineLabel}</strong></span>` : ''}${runtimeActivityHtml}
                     </div>
                 </div>
                 ${operationHtml}

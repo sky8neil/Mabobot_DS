@@ -163,6 +163,9 @@ def portable_config(config):
         if profile["engine"] == "codex":
             profile["runtime_options"] = select(config["profiles"][key].get("runtime_options", {}),
                 ("fast_mode", "context_window", "supports_web_search", "supports_vision"))
+        if profile["engine"] == "hermes":
+            profile["runtime_options"] = select(config["profiles"][key].get("runtime_options", {}),
+                ("provider_name", "base_url", "context_window"))
         if profile["engine"] == "antigravity":
             options = select(config["profiles"][key].get("runtime_options", {}),
                 ("usage_mode", "runtime", "version", "tier", "extra_credits", "owner_chat_id", "owner_identity_ref",

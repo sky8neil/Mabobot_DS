@@ -74,6 +74,19 @@ def list_profiles():
             from app.services.antigravity_profiles import present
             profiles.append(present(name, profile, store=service.config.store))
             continue
+        if profile["engine"] == "hermes":
+            capabilities = profile_capabilities(service, name, profile)
+            options = profile.get("runtime_options", {})
+            profiles.append({"name": name, "engine": "hermes", "model": profile["model"],
+                "reasoning_effort": profile.get("reasoning_effort", "high"), "auth_type": "gateway",
+                "auth_source": "hermes_gateway", "available": True, "capabilities": capabilities,
+                "authentication": {"status": "gateway",
+                    "message": "由 Hermes gateway 使用自身 config.yaml 的模型配置"},
+                "provider_name": options.get("provider_name") or "Hermes gateway",
+                "setup_status": "ready", "base_url": options.get("base_url", ""),
+                "protocol": "chat_completions", "profile_source": "gateway", "catalog_provider": "",
+                "context_window": options.get("context_window", 0), "supports_vision": False})
+            continue
         if profile["engine"] != "opencode":
             continue
         capabilities = profile_capabilities(service, name, profile)
@@ -107,13 +120,13 @@ def select_default(profile_id):
     elif profile["engine"] == "antigravity":
         from app.services.antigravity_profiles import PROFILE_PENDING
         raise ValueError(PROFILE_PENDING)
-    elif profile_capabilities(service, profile_id, profile)["tool_calling"] != "verified":
+    elif profile["engine"] == "opencode" and profile_capabilities(service, profile_id, profile)["tool_calling"] != "verified":
         raise ValueError("请先完成 OpenCode 登录和连接验证")
     revision, config = service.config.read()
     config["defaults"][profile["engine"]] = profile_id
     config["default_engine"] = profile["engine"]
     # A native-only installation retains its original execution path.
-    config["enabled"] = config["enabled"] or profile["engine"] == "opencode"
+    config["enabled"] = config["enabled"] or profile["engine"] in {"opencode", "hermes"}
     service.config.save(config, expected_revision=revision)
     return {"default_profile_id": profile_id, "engine": profile["engine"]}
 
@@ -161,7 +174,7 @@ def prepare_chat_profile(profile_id, *, user_id=None, previous_profile_id=None, 
             native = get_codex_profile_service().get_profile(previous_profile_id)
             if native and native.get("available"):
                 register_codex_profile(service, previous_profile_id)
-    elif profile_capabilities(service, profile_id, profile)["tool_calling"] != "verified":
+    elif profile["engine"] == "opencode" and profile_capabilities(service, profile_id, profile)["tool_calling"] != "verified":
         raise ValueError("请先完成 OpenCode 登录和连接验证")
     if not config["enabled"]:
         native_default = get_codex_profile_service().default_profile_id()

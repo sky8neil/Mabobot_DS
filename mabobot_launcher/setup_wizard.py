@@ -14,11 +14,12 @@ import time
 from .constants import PROJECT_ROOT
 
 STEPS = ("welcome", "codex", "components", "finish")
-ACTIONS = {"wsl", "wsl_terminal", "codex", "opencode", "browser", "media", "file_tools"}
+ACTIONS = {"wsl", "wsl_terminal", "codex", "opencode", "browser", "media", "file_tools", "hermes"}
 LABELS = {"wsl": "安装 WSL 与 Ubuntu", "wsl_terminal": "初始化 Linux 用户",
           "codex": "准备 Codex", "browser": "安装浏览器", "media": "安装媒体组件",
           "file_tools": "安装文件处理工具"}
 LABELS["opencode"] = "安装 OpenCode（可选）"
+LABELS["hermes"] = "安装 Hermes"
 
 
 def _run(argv, *, timeout=30):
@@ -54,11 +55,52 @@ def probe_wsl() -> dict:
         return {"state": "error", "detail": "WSL 未能响应；刚安装后请重启电脑，否则打开安装帮助排查"}
 
 
+def probe_hermes() -> dict:
+    """Read-only Hermes check: installed binary + gateway ``/health``."""
+    from app.services.hermes_skill_service import default_hermes_home
+    home = default_hermes_home()
+    binary = home / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
+    installed = binary.is_file() or (home / "hermes.exe").is_file() or (home / "bin" / "hermes").is_file()
+    reachable, version = False, ""
+    try:
+        from app.services.hermes_client import HermesClient
+        info = HermesClient(timeout=5.0).health()
+        if isinstance(info, dict):
+            reachable = str(info.get("status") or "") == "ok"
+            version = str(info.get("version") or "")
+    except Exception:
+        reachable = False
+    if reachable:
+        detail = "Hermes Gateway 已就绪" + (f" · v{version}" if version else "")
+    elif installed:
+        detail = "已安装 Hermes，但网关未响应；请启动 Hermes Gateway 后重新检测"
+    else:
+        detail = "尚未安装 Hermes，或网关地址未配置（HERMES_API_URL）"
+    return {"ready": reachable, "installed": installed, "version": version, "detail": detail}
+
+
+def _hermes_profile_status() -> dict:
+    """Whether a Hermes Profile is registered as the default model selector."""
+    try:
+        from app.services.execution_service import get_execution_service
+        _, config = get_execution_service().config.read()
+        profile_id = str((config.get("defaults") or {}).get("hermes") or "")
+        profile = (config.get("profiles") or {}).get(profile_id) or {}
+        ready = bool(profile_id) and profile.get("engine") == "hermes" and not profile.get("retiring") \
+            and bool(profile.get("model"))
+        if ready:
+            return {"ready": True, "detail": f"Hermes Profile {profile_id} · {profile.get('model')}"}
+        return {"ready": False, "detail": "请在引擎中心新建 Hermes Profile 并设为默认"}
+    except Exception:
+        return {"ready": False, "detail": "暂无法读取引擎配置，请打开引擎中心检查"}
+
+
 def probe_setup() -> dict:
     from app.services.engine_deployment import enabled_engines, deployment_status
     from app.services.file_tools_runtime import _default_use_wsl, get_file_tools_runtime
     from app.utils.browser_executable import find_chrome_executable
     codex_enabled = "codex" in enabled_engines()
+    hermes_enabled = "hermes" in enabled_engines()
     use_wsl = _default_use_wsl() if codex_enabled else False
     wsl = probe_wsl() if use_wsl else {"state": "native", "detail": "使用已配置的本机 Codex"}
     result = {"wsl": wsl, "use_wsl": use_wsl, "codex": {"ready": False, "detail": "等待运行环境"},
@@ -67,9 +109,13 @@ def probe_setup() -> dict:
     from app.services.opencode_installation import status as opencode_status
     native = opencode_status()
     result["opencode"] = {"ready": native.get("installed", False), "detail": native.get("message", "可选组件，尚未安装")}
+    if hermes_enabled:
+        result["hermes"] = probe_hermes()
     if not codex_enabled:
-        result["codex"] = {"ready": False, "disabled": True, "detail": "此部署未启用 Codex；请在引擎中心配置 OpenCode"}
-        result["profile"] = {"ready": False, "detail": "OpenCode 在引擎中心独立登录及验证"}
+        result["codex"] = {"ready": False, "disabled": True,
+                           "detail": "此部署未启用 Codex" if not hermes_enabled else "此部署以 Hermes 为引擎，无需 Codex"}
+        result["profile"] = _hermes_profile_status() if hermes_enabled else {
+            "ready": False, "detail": "OpenCode 在引擎中心独立登录及验证"}
     # Never start a distribution before its user has finished the interactive first launch.
     if codex_enabled and wsl["state"] in {"ready", "native"}:
         runtime = get_file_tools_runtime(force=True)
@@ -140,6 +186,11 @@ def installation_command(action: str) -> tuple[list[str], bool]:
     if action == "opencode":
         from app.services.opencode_installation import command
         return command(), True
+    if action == "hermes":
+        if os.name != "nt":
+            raise ValueError("Hermes 安装入口面向 Windows；当前环境请按部署文档安装")
+        return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                str(PROJECT_ROOT / "scripts/launcher/prepare_hermes.ps1")], True
     if action == "browser":
         return [sys.executable, "-m", "playwright", "install", "chromium"], False
     if action == "media":
@@ -253,7 +304,7 @@ class SetupWizard:
             self._checked_at = time.monotonic()
             self._checking = False
             action = self._operation.get("action")
-            if self._operation.get("status") == "finished" and action in {"codex", "opencode", "browser", "media", "file_tools"}:
+            if self._operation.get("status") == "finished" and action in {"codex", "hermes", "opencode", "browser", "media", "file_tools"}:
                 check = checks.get(action)
                 if check is not None:
                     self._operation.update(

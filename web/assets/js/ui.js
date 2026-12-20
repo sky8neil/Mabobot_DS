@@ -9,7 +9,6 @@ const UI = {
     routes: {
         dashboard: '/',
         codex: '/ai-center',
-        terminal: '/terminal',
         users: '/chats',
         roles: '/assistant',
         schedules: '/scheduled-tasks',

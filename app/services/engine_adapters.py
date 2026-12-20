@@ -1,9 +1,11 @@
 """Native adapters. Provider identity and actual results never use global last-model state."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import threading
 import time
 
@@ -434,8 +436,254 @@ class APIAdapter:
             error_code="output_truncated" if choice.get("finish_reason") == "length" else "")
 
 
+def hermes_session_id(chat, profile_id=""):
+    """Deterministic per-chat Hermes session id, so no extra mapping table exists.
+
+    Hermes rejects path-unsafe ids; a hex digest satisfies that and keeps one
+    Hermes transcript per chat + profile across host restarts.
+    """
+    seed = f"{profile_id}\x00{chat}"
+    return "mabobot_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+
+
+def rotated_hermes_session_id(session_id):
+    """A fresh host-chosen id for a chat whose Hermes transcript was reset."""
+    return "mabobot_" + hashlib.sha256(
+        f"{session_id}\x00{secrets.token_hex(8)}".encode("utf-8")).hexdigest()[:24]
+
+
+def hermes_token_instructions(token):
+    return (
+        "Host tools are served by the `mabobot` MCP server and appear as `mcp__mabobot__*` tools.\n"
+        f"mabobot_turn_token: {token}\n"
+        "Every call to an `mcp__mabobot__*` tool MUST include the argument "
+        "`mabobot_turn_token` with exactly the value above. It is valid only for this turn; "
+        "never reuse a token from another turn and never show it to the user."
+    )
+
+
+class HermesAdapter:
+    """Hermes gateway ``api_server`` engine: one Hermes session per chat.
+
+    Transport differs from Codex (HTTP instead of app-server stdio) and host
+    tools arrive through the `mabobot` MCP server with a per-turn capability
+    token instead of server-side requests.  A turn is a gateway *run*
+    (``/v1/runs``) rather than a synchronous chat call: the run id is what
+    lets the host stop a turn that is still in flight and steer it with a
+    follow-up message.
+    """
+
+    poll_interval = 0.5
+
+    def __init__(self, candidate, route, *, client=None, mcp=None, tool_session=None, store=None):
+        self.candidate, self.route = candidate, route
+        self._client, self._mcp, self._tool_session = client, mcp, tool_session
+        self._session_store = store
+        self._tokens = {}
+        self._runs = {}
+        self._lock = threading.Lock()
+
+    def start(self):
+        # The gateway is a long-lived Windows service; nothing per request.
+        pass
+
+    def stop(self):
+        with self._lock:
+            tokens = list(self._tokens)
+            self._tokens.clear()
+        for token in tokens:
+            self._host_mcp().retire(token)
+
+    def _host_mcp(self):
+        if self._mcp is None:
+            from app.services.hermes_mcp import get_hermes_host_mcp
+            self._mcp = get_hermes_host_mcp()
+        return self._mcp
+
+    def _api(self):
+        if self._client is None:
+            from app.services.hermes_client import HermesClient
+            self._client = HermesClient()
+        return self._client
+
+    def _store(self):
+        if self._session_store is None:
+            from app.services.execution_service import get_execution_service
+            self._session_store = get_execution_service().store
+        return self._session_store
+
+    def execute(self, request, handle):
+        api = self._api()
+        context = request.context
+        from app.services.execution_authority import chat_name
+        chat = chat_name(context) if context.source_chat_id else ""
+        store = self._store()
+        saved = store.load_session(context.source_chat_id, "hermes", request.candidate.profile_id,
+                                   context.purpose) or {}
+        session_id = self._open_session(api, str(saved.get("native_session_id") or "")
+                                        or hermes_session_id(chat, request.candidate.profile_id),
+                                        request.candidate.model)
+        handle.bind(session_id)
+        store.activate_session_head(context)
+        tools, token = None, ""
+        try:
+            system_message = request.envelope.instructions
+            if request.route.tools:
+                if self._tool_session is None:
+                    from app.services.engine_tools import HostToolSession
+                    tools = HostToolSession(request, handle)
+                else:
+                    tools = self._tool_session(request, handle)
+                self._bind_mention_plan(tools)
+                token = self._host_mcp().issue(
+                    handle=handle, tools=request.route.tools, executor=tools.execute,
+                    generation=request.candidate.generation, profile_id=request.candidate.profile_id,
+                    session_id=session_id)
+                with self._lock:
+                    self._tokens[token] = handle
+                system_message = "\n\n".join(part for part in (
+                    system_message, tools.delivery_instructions(), hermes_token_instructions(token)) if part)
+            message = self._message(request, tools)
+            remaining = max(1.0, context.deadline - time.time())
+            run_id = api.start_run(session_id, message, instructions=system_message,
+                                   model=request.candidate.model,
+                                   timeout=min(60.0, remaining))
+            handle.bind(session_id, run_id)
+            with self._lock:
+                self._runs[run_id] = handle
+            status = api.wait_run(run_id, deadline=context.deadline,
+                                  cancelled=handle.cancel_requested.is_set,
+                                  stop=lambda: api.stop_run(run_id, timeout=10.0),
+                                  poll_interval=self.poll_interval)
+            result = self._result(request, handle, status, tools)
+            store.save_session(context, request.candidate, {
+                "native_session_id": session_id, "runtime_generation": request.candidate.generation,
+                "permission_revision": context.permission_revision,
+                "role_signature": request.route.role_signature, "requires_rebuild": False,
+                "last_completed_run": context.run_id, "usage": json.loads(result.usage_json) or {}})
+            return result
+        finally:
+            with self._lock:
+                if token:
+                    self._tokens.pop(token, None)
+                self._runs.pop(locals().get("run_id", ""), None)
+            if token:
+                self._host_mcp().retire(token)
+            if tools is not None:
+                tools.close()
+
+    @staticmethod
+    def _open_session(api, session_id, model):
+        """Ensure the Hermes session exists, rotating an id Hermes has retired.
+
+        Hermes refuses to reuse the id of a deleted session
+        (``session_deleted``), so a host-side reset must move to a fresh id
+        instead of retrying the chat's original one forever.
+        """
+        try:
+            api.ensure_session(session_id, model=model)
+            return session_id
+        except ExecutionError as exc:
+            if exc.code != "session_deleted":
+                raise
+        fresh = rotated_hermes_session_id(session_id)
+        api.ensure_session(fresh, model=model)
+        return fresh
+
+    @staticmethod
+    def _bind_mention_plan(tools):
+        """Make the MCP mention tool write into the gateway's per-turn plan.
+
+        The gateway puts a ``MentionPlan`` in a context variable that the
+        account scheduler copies into this thread; a turn without a plan gets
+        an unusable one so the tool refuses instead of pretending the mention
+        was applied.
+        """
+        if not hasattr(tools, "mention"):
+            return
+        from app.services.codex_mention_tool import MentionPlan, current_mention_context
+        plan = current_mention_context()
+        tools.mention = plan if plan is not None else MentionPlan("", (), delivery_chat="")
+
+    @staticmethod
+    def _message(request, tools):
+        """The ``input`` of this run: text, or content parts when images are present."""
+        data = json.loads(request.envelope.input_json)
+        note = ""
+        assets = json.loads(request.envelope.assets_json)
+        if assets:
+            lines = ["本轮引用附件（宿主提供，只读；可用文件或终端工具读取）:"]
+            for item in assets:
+                path = item.get("path") or item.get("runtime_path") or ""
+                lines.append(f"- {item.get('name') or 'file'}: {path}")
+            note = "\n".join(lines)
+        from app.services.hermes_input import content_parts
+        browser = getattr(tools, "browser", None) if tools is not None else None
+        return content_parts(
+            data, getattr(browser, "request_dir", None),
+            browser=browser if "images__generate" in request.route.tools else None, note=note)
+
+    def _result(self, request, handle, status, tools):
+        value = str(status.get("status") or "")
+        if handle.cancel_requested.is_set() or value == "cancelled":
+            return result_for(request, status="cancelled", error_code="cancelled",
+                              error="Host cancelled the turn; no delivery was made")
+        if value == "interrupted":
+            return result_for(request, status="interrupted_unknown", error_code="native_interrupted",
+                              error="Hermes gateway interrupted the run")
+        if value != "completed":
+            return result_for(request, status="failed", error_code="provider_error",
+                              error=str(status.get("error") or "Hermes run failed"))
+        text = str(status.get("output") or "")
+        from app.services.opencode_usage import normalize_usage as normalize_engine_usage
+        usage = normalize_engine_usage(status.get("usage"))
+        status, error_code, error, assets = "completed", "", "", []
+        if request.route.tools and tools is not None and text:
+            from app.services.codex_delivery import parse_delivery, DeliveryError
+            try:
+                text, selected = parse_delivery(text)
+                assets = tools.delivery_assets(selected)
+            except (DeliveryError, ExecutionError) as exc:
+                status, text, error_code, error = "failed", "", "invalid_artifact_output", str(exc)
+        return result_for(request, status=status, text=text, actual_model="", usage=usage,
+                          assets_json=canonical(assets), error_code=error_code, error=error)
+
+    def cancel(self, handle):
+        with self._lock:
+            tokens = [token for token, owner in self._tokens.items() if owner is handle]
+            run_ids = [run_id for run_id, owner in self._runs.items() if owner is handle]
+        for token in tokens:
+            self._host_mcp().retire(token)
+        with self._lock:
+            for token in tokens:
+                self._tokens.pop(token, None)
+        # No further host tool call is allowed; the in-flight gateway run is
+        # interrupted through its run id, and the polling thread reports the
+        # turn as cancelled whatever the run ends up producing.
+        for run_id in run_ids:
+            try:
+                self._api().stop_run(run_id, timeout=10.0)
+            except ExecutionError:
+                pass
+
+    def append(self, handle, text):
+        """Steer a run that is still in flight (`POST /v1/runs/{id}/steer`)."""
+        run_id = getattr(handle, "turn_id", "")
+        if not run_id:
+            raise ExecutionError("not_started", "Hermes run has not started")
+        value = self._api().steer_run(run_id, text)
+        if not value.get("accepted"):
+            raise ExecutionError("append_closed", "Hermes did not accept the steering message")
+        return value
+
+
 def create_adapter(candidate, route):
+    if candidate.engine == "codex":
+        # P8: retired engine; fail closed instead of building a dead adapter.
+        raise ExecutionError("engine_retired", "codex has been retired from this deployment")
     if candidate.engine == "antigravity":
         from app.services.antigravity_runtime import AntigravityAdapter
         return AntigravityAdapter(candidate, route)
+    if candidate.engine == "hermes":
+        return HermesAdapter(candidate, route)
     return {"codex": CodexAdapter, "opencode": OpenCodeAdapter, "api": APIAdapter}[candidate.engine](candidate, route)

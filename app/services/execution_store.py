@@ -424,7 +424,7 @@ class ExecutionStore:
             head = db.execute("SELECT run_id FROM engine_session_heads WHERE chat_id=? AND purpose=?", (context.source_chat_id, context.purpose)).fetchone()
             if not head or head[0] != context.run_id:
                 return False
-            if candidate.engine == "opencode" and "usage" in state:
+            if candidate.engine in {"opencode", "hermes"} and "usage" in state:
                 previous = db.execute("SELECT state_json FROM engine_sessions WHERE chat_id=? AND engine=? AND profile_id=? AND purpose=?",
                     (context.source_chat_id, candidate.engine, candidate.profile_id, context.purpose)).fetchone()
                 old = json.loads(previous[0]) if previous else {}
@@ -442,9 +442,9 @@ class ExecutionStore:
             db.execute("INSERT INTO engine_sessions VALUES(?,?,?,?,?) ON CONFLICT(chat_id,engine,profile_id,purpose) DO UPDATE SET state_json=excluded.state_json", (context.source_chat_id, candidate.engine, candidate.profile_id, context.purpose, canonical(state)))
         return True
 
-    def manage_opencode_session(self, chat_id, profile_id, *, delete=False):
+    def manage_opencode_session(self, chat_id, profile_id, *, delete=False, engine='opencode'):
         """Reset/remove one foreground session without erasing archive or task history."""
-        key = (chat_id, 'opencode', profile_id, 'foreground')
+        key = (chat_id, engine, profile_id, 'foreground')
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT state_json FROM engine_sessions WHERE chat_id=? AND engine=? AND profile_id=? AND purpose=?', key).fetchone()
@@ -453,7 +453,7 @@ class ExecutionStore:
             for run in db.execute("SELECT context_json,route_json FROM engine_runs WHERE status NOT IN ('completed','failed','skipped','cancelled')"):
                 context, route = json.loads(run['context_json']), json.loads(run['route_json'])
                 if context['source_chat_id'] == chat_id and context['purpose'] == 'foreground' and any(
-                        c['engine'] == 'opencode' and c['profile_id'] == profile_id for c in route['candidates']):
+                        c['engine'] == engine and c['profile_id'] == profile_id for c in route['candidates']):
                     raise ExecutionError('session_busy', '该会话仍有运行中或待核对的任务，请先中断或处理任务')
             cutoff = time.time()
             db.execute('INSERT INTO engine_session_controls VALUES(?,?,?,?,?) ON CONFLICT(chat_id,engine,profile_id,purpose) DO UPDATE SET cutoff=excluded.cutoff', (*key, cutoff))
