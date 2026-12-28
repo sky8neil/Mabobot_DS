@@ -230,6 +230,73 @@ def srt_text_to_plain(srt_text: str) -> str:
     return "\n".join(lines)
 
 
+def _remote_asr_base(remote_url: str) -> str:
+    base = (remote_url or "").strip().rstrip("/")
+    if not base:
+        raise LocalASRError("远端 ASR 地址为空")
+    if "://" not in base:
+        base = "http://" + base
+    return base
+
+
+def _remote_asr_post_json(endpoint: str, payload: dict, *, timeout_sec: int, logger=None) -> str:
+    import httpx
+
+    _log(logger, "info", f"[*] 远端 ASR 请求: {endpoint}")
+    try:
+        response = httpx.post(endpoint, json=payload, timeout=max(30, int(timeout_sec)))
+        response.raise_for_status()
+        data = response.json()
+    except Exception as exc:  # noqa: BLE001
+        raise LocalASRError(f"远端 ASR 请求失败: {exc}") from exc
+    transcript = srt_text_to_plain(data.get("text") or "")
+    if not transcript:
+        raise LocalASRError("远端 ASR 已完成，但没有生成有效文字")
+    _log(
+        logger,
+        "info",
+        f"[+] 远端 ASR 完成，共提取 {len(transcript)} 个字符 "
+        f"(job={data.get('job')}, elapsed={data.get('elapsed_sec')}s)",
+    )
+    return transcript
+
+
+def _remote_asr_post_file(endpoint: str, wav_path: Path, *, timeout_sec: int, logger=None) -> str:
+    import httpx
+
+    _log(logger, "info", f"[*] 远端 ASR 上传音频: {endpoint} ({wav_path.name})")
+    try:
+        response = httpx.post(
+            endpoint,
+            content=wav_path.read_bytes(),
+            headers={"X-Filename": wav_path.name},
+            timeout=max(30, int(timeout_sec)),
+        )
+        response.raise_for_status()
+        data = response.json()
+    except Exception as exc:  # noqa: BLE001
+        raise LocalASRError(f"远端 ASR 上传失败: {exc}") from exc
+    transcript = srt_text_to_plain(data.get("text") or "")
+    if not transcript:
+        raise LocalASRError("远端 ASR 已完成，但没有生成有效文字")
+    _log(
+        logger,
+        "info",
+        f"[+] 远端 ASR 完成，共提取 {len(transcript)} 个字符 "
+        f"(job={data.get('job')}, elapsed={data.get('elapsed_sec')}s)",
+    )
+    return transcript
+
+
+def _read_cookies_text(path: str) -> str:
+    try:
+        if path and os.path.isfile(path):
+            return Path(path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        pass
+    return ""
+
+
 def _transcribe_wav(
     wav_path: Path,
     *,
@@ -238,7 +305,15 @@ def _transcribe_wav(
     vad_path: Path,
     timeout_sec: int,
     logger=None,
+    remote_url: Optional[str] = None,
 ) -> str:
+    if (remote_url or "").strip():
+        return _remote_asr_post_file(
+            _remote_asr_base(remote_url) + "/transcribe-file",
+            wav_path,
+            timeout_sec=timeout_sec,
+            logger=logger,
+        )
     _log(logger, "info", "[*] 等待本地 ASR 单任务执行槽...")
     with _LOCAL_ASR_SEMAPHORE:
         _log(logger, "info", "[*] SenseVoice F32 开始本地识别（CPU AVX2）...")
@@ -286,6 +361,7 @@ def file_transcribe_local(
     ffmpeg_bin: Optional[str] = None,
     timeout_sec: int = 600,
     logger=None,
+    remote_url: Optional[str] = None,
 ) -> str:
     """Transcribe an already downloaded video using the shared local ASR slot.
 
@@ -294,13 +370,17 @@ def file_transcribe_local(
     source = Path(source_path)
     if not source.is_file():
         raise LocalASRError(f"本地媒体文件不存在: {source}")
-    runtime, model, vad = (
-        Path(os.path.expandvars(path)).expanduser().resolve()
-        for path in (runtime_path, model_path, vad_path)
-    )
-    missing = [str(path) for path in (runtime, model, vad) if not path.is_file()]
-    if missing:
-        raise LocalASRError(f"本地 ASR 资源不存在: {', '.join(missing)}")
+    remote = (remote_url or "").strip()
+    if remote:
+        runtime, model, vad = Path("."), Path("."), Path(".")
+    else:
+        runtime, model, vad = (
+            Path(os.path.expandvars(path)).expanduser().resolve()
+            for path in (runtime_path, model_path, vad_path)
+        )
+        missing = [str(path) for path in (runtime, model, vad) if not path.is_file()]
+        if missing:
+            raise LocalASRError(f"本地 ASR 资源不存在: {', '.join(missing)}")
     if not ffmpeg_bin:
         from app.utils.video_frames import _resolve_media_tools
 
@@ -316,6 +396,7 @@ def file_transcribe_local(
             vad_path=vad,
             timeout_sec=max(30, int(timeout_sec)),
             logger=logger,
+            remote_url=remote,
         )
 
 
@@ -332,8 +413,34 @@ def bili_transcribe_local(
     cache_enabled: bool = True,
     cache_dir: Optional[str] = None,
     logger=None,
+    remote_url: Optional[str] = None,
 ) -> str:
-    """Download one Bilibili audio track and transcribe it locally."""
+    """Download one Bilibili audio track and transcribe it locally (or on the remote ASR host)."""
+    remote = (remote_url or "").strip()
+    if remote:
+        resolved_cache_dir = Path(cache_dir or Path.cwd() / "data" / "asr_cache" / "summary_plus")
+        clean_url, video_key = _bilibili_identity(url)
+        safe_key = re.sub(r"[^a-zA-Z0-9_.-]+", "_", video_key)
+        transcript_cache = resolved_cache_dir / f"{safe_key}_remote.txt"
+        if cache_enabled and transcript_cache.is_file():
+            cached = transcript_cache.read_text(encoding="utf-8").strip()
+            if cached:
+                _log(logger, "info", f"[+] 命中远端 ASR 缓存: {transcript_cache.name}")
+                return cached
+        payload = {"url": clean_url, "language": "zh"}
+        cookies_text = _read_cookies_text(cookies_path)
+        if cookies_text:
+            payload["cookies"] = cookies_text
+        transcript = _remote_asr_post_json(
+            _remote_asr_base(remote) + "/transcribe-url",
+            payload,
+            timeout_sec=timeout_sec,
+            logger=logger,
+        )
+        if cache_enabled:
+            _write_cache(transcript_cache, transcript)
+        return transcript
+
     runtime = Path(runtime_path).expanduser().resolve()
     model = Path(model_path).expanduser().resolve()
     vad = Path(vad_path).expanduser().resolve()
@@ -401,8 +508,39 @@ def douyin_transcribe_local(
     cache_enabled: bool = True,
     cache_dir: Optional[str] = None,
     logger=None,
+    remote_url: Optional[str] = None,
 ) -> str:
-    """Download one Douyin audio track and transcribe it locally."""
+    """Download one Douyin audio track and transcribe it locally (or on the remote ASR host)."""
+    remote = (remote_url or "").strip()
+    if remote:
+        resolved_cache_dir = Path(cache_dir or Path.cwd() / "data" / "asr_cache" / "summary_plus")
+        url_digest = hashlib.sha256((url or "").encode("utf-8")).hexdigest()[:20]
+        transcript_cache = resolved_cache_dir / f"douyin_{url_digest}_remote.txt"
+        if cache_enabled and transcript_cache.is_file():
+            cached = transcript_cache.read_text(encoding="utf-8").strip()
+            if cached:
+                _log(logger, "info", f"[+] 命中远端 ASR 缓存: {transcript_cache.name}")
+                return cached
+        payload = {"url": url, "language": "zh"}
+        cookie_path = ""
+        args = list(cookie_args or [])
+        if "--cookies" in args:
+            idx = args.index("--cookies")
+            if idx + 1 < len(args):
+                cookie_path = args[idx + 1]
+        cookies_text = _read_cookies_text(cookie_path)
+        if cookies_text:
+            payload["cookies"] = cookies_text
+        transcript = _remote_asr_post_json(
+            _remote_asr_base(remote) + "/transcribe-url",
+            payload,
+            timeout_sec=timeout_sec,
+            logger=logger,
+        )
+        if cache_enabled:
+            _write_cache(transcript_cache, transcript)
+        return transcript
+
     runtime = Path(runtime_path).expanduser().resolve()
     model = Path(model_path).expanduser().resolve()
     vad = Path(vad_path).expanduser().resolve()

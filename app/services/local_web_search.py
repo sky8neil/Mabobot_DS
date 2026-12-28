@@ -11,6 +11,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import math
+import os
 import socket
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -56,7 +57,11 @@ class LocalWebSearchService:
         fetch_max_bytes: int = 1_500_000,
         fetch_excerpt_chars: int = 5000,
         proxy: Optional[str] = None,
+        searxng_url: Optional[str] = None,
     ) -> None:
+        self.searxng_url = str(
+            searxng_url if searxng_url is not None else (os.getenv("SEARXNG_URL") or "")
+        ).strip().rstrip("/")
         self.region = str(region or "cn-zh").strip() or "cn-zh"
         self.safesearch = (
             str(safesearch or "moderate").strip().lower()
@@ -82,7 +87,7 @@ class LocalWebSearchService:
             query = " ".join(str(raw_query or "").split())[:400]
             if query and query not in normalized_queries:
                 normalized_queries.append(query)
-            if len(normalized_queries) >= 3:
+            if len(normalized_queries) >= 2:
                 break
         if not normalized_queries:
             return []
@@ -102,40 +107,58 @@ class LocalWebSearchService:
         )
 
         for query in normalized_queries:
-            try:
-                client = DDGS(proxy=self.proxy, timeout=self.timeout_seconds)
-                raw_results = client.text(
-                    query,
-                    region=self.region,
-                    safesearch=self.safesearch,
-                    timelimit=supported_time_limit,
-                    max_results=per_query_limit,
-                    backend="auto",
-                )
-            except Exception as exc:  # DDGS wraps several provider-specific failures.
-                errors.append(f"{query}: {type(exc).__name__}: {exc}")
-                logger.warning("DDGS search failed for %r: %s", query, exc)
-                continue
-
-            for raw in raw_results or []:
-                if not isinstance(raw, dict):
-                    continue
-                url = str(raw.get("href") or raw.get("url") or "").strip()
-                if not url or url in seen_urls:
-                    continue
-                parsed = urlsplit(url)
-                if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-                    continue
-                seen_urls.add(url)
-                results.append(
-                    SearchResult(
-                        query=query,
-                        title=" ".join(str(raw.get("title") or url).split())[:500],
-                        url=url,
-                        snippet=" ".join(str(raw.get("body") or raw.get("snippet") or "").split())[:2000],
-                        source=str(raw.get("source") or parsed.hostname or "")[:200],
+            query_results: List[SearchResult] = []
+            if self.searxng_url:
+                try:
+                    query_results = self._search_searxng(
+                        query,
+                        limit=per_query_limit,
+                        time_limit=supported_time_limit,
                     )
-                )
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"searxng {query}: {type(exc).__name__}: {exc}")
+                    logger.warning("SearXNG search failed for %r: %s", query, exc)
+
+            if not query_results:
+                try:
+                    client = DDGS(proxy=self.proxy, timeout=self.timeout_seconds)
+                    raw_results = client.text(
+                        query,
+                        region=self.region,
+                        safesearch=self.safesearch,
+                        timelimit=supported_time_limit,
+                        max_results=per_query_limit,
+                        backend="auto",
+                    )
+                except Exception as exc:  # DDGS wraps several provider-specific failures.
+                    errors.append(f"{query}: {type(exc).__name__}: {exc}")
+                    logger.warning("DDGS search failed for %r: %s", query, exc)
+                    continue
+
+                for raw in raw_results or []:
+                    if not isinstance(raw, dict):
+                        continue
+                    url = str(raw.get("href") or raw.get("url") or "").strip()
+                    if not url:
+                        continue
+                    parsed = urlsplit(url)
+                    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                        continue
+                    query_results.append(
+                        SearchResult(
+                            query=query,
+                            title=" ".join(str(raw.get("title") or url).split())[:500],
+                            url=url,
+                            snippet=" ".join(str(raw.get("body") or raw.get("snippet") or "").split())[:2000],
+                            source=str(raw.get("source") or parsed.hostname or "")[:200],
+                        )
+                    )
+
+            for item in query_results:
+                if item.url in seen_urls:
+                    continue
+                seen_urls.add(item.url)
+                results.append(item)
                 if len(results) >= self.max_results:
                     break
             if len(results) >= self.max_results:
@@ -147,6 +170,64 @@ class LocalWebSearchService:
         if fetch_pages and self.fetch_max_pages > 0 and results:
             self._fill_page_excerpts(results[: self.fetch_max_pages])
         return results
+
+    def _search_searxng(
+        self,
+        query: str,
+        *,
+        limit: int,
+        time_limit: Optional[str] = None,
+    ) -> List[SearchResult]:
+        """Query a SearXNG instance's JSON API (primary backend when SEARXNG_URL is set)."""
+        import httpx
+
+        if not self.searxng_url:
+            return []
+        params = {
+            "q": query,
+            "format": "json",
+            "safesearch": {"on": "2", "moderate": "1", "off": "0"}.get(self.safesearch, "1"),
+        }
+        region_lower = self.region.lower()
+        if "zh" in region_lower or region_lower.startswith("cn"):
+            params["language"] = "zh-CN"
+        elif region_lower:
+            params["language"] = "en-US"
+        if time_limit:
+            params["time_range"] = {"d": "day", "w": "week", "m": "month", "y": "year"}.get(time_limit, "")
+            if not params["time_range"]:
+                params.pop("time_range")
+
+        response = httpx.get(
+            self.searxng_url + "/search",
+            params=params,
+            timeout=self.timeout_seconds,
+            headers={"Accept": "application/json"},
+        )
+        response.raise_for_status()
+        data = response.json()
+        out: List[SearchResult] = []
+        for raw in data.get("results") or []:
+            if not isinstance(raw, dict):
+                continue
+            url = str(raw.get("url") or "").strip()
+            if not url:
+                continue
+            parsed = urlsplit(url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                continue
+            out.append(
+                SearchResult(
+                    query=query,
+                    title=" ".join(str(raw.get("title") or url).split())[:500],
+                    url=url,
+                    snippet=" ".join(str(raw.get("content") or raw.get("snippet") or "").split())[:2000],
+                    source=str(raw.get("engine") or parsed.hostname or "")[:200],
+                )
+            )
+            if len(out) >= limit:
+                break
+        return out
 
     def _fill_page_excerpts(self, results: List[SearchResult]) -> None:
         workers = min(3, len(results))

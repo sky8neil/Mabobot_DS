@@ -203,23 +203,21 @@ class HermesHostMCP:
         with self._lock:
             record = self._bindings.get(token)
             usable = record is not None and not record.retired and record.expires_at > now
-            stale = token in self._retired
             live = [item for item in self._bindings.values()
                     if not item.retired and item.expires_at > now]
         if not usable or record is None:
-            # A stale token from this gateway's own transcript is the common
-            # case (the model repeats last turn's arguments).  With exactly one
-            # live turn it can only belong to that turn, so recover instead of
-            # failing the turn; everything else stays refused.
-            if stale and len(live) == 1:
+            # A token from an earlier turn is the common case (the model repeats
+            # last turn's arguments), and after a Mabobot restart the token is
+            # simply unknown because bindings live in memory only.  With exactly
+            # one live turn any stale token can only belong to that turn, so
+            # recover instead of failing the turn; everything else stays refused.
+            if len(live) == 1:
                 record = live[0]
             else:
                 self.last_rejected_token = token
-                hint = (f" Current token: {TOKEN_ARGUMENT}: {live[0].token}"
-                        if len(live) == 1 else "")
                 return self.dispatcher.error(
                     "Host tool call rejected: this turn token is unknown, expired or already retired. "
-                    "Use only the token from the current turn's system message." + hint)
+                    "Use only the token from the current turn's system message.")
         cleaned = {key: value for key, value in arguments.items() if key != TOKEN_ARGUMENT}
         return self.dispatcher.dispatch_bound(
             record.binding, {**params, "arguments": cleaned},

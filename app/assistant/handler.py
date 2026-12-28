@@ -3309,6 +3309,7 @@ class AssistantHandler:
                 ffmpeg_bin=str(setting("ffmpeg_path", "") or "").strip() or None,
                 timeout_sec=max(30, int(setting("local_asr_timeout_seconds", 600))),
                 logger=logger,
+                remote_url=str(setting("local_asr_remote_url", "") or "").strip(),
             )
         except Exception as exc:
             logger.warning("🎙️ 引用视频本地语音识别不可用，继续使用四张抽帧: %s", exc)

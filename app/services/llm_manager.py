@@ -1,4 +1,4 @@
-"""
+﻿"""
 统一大模型管理服务 - 基于 LiteLLM
 支持 OpenAI、Gemini、DeepSeek 等 100+ 模型
 """
@@ -315,8 +315,10 @@ class LLMManager:
                 get_litellm().aiohttp_trust_env = True
                 logger.info("🌐 代理已配置（地址已隐藏，NO_PROXY=%s）", no_proxy_val)
             else:
-                for var in proxy_vars + ["NO_PROXY", "no_proxy", "AIOHTTP_TRUST_ENV"]:
+                for var in proxy_vars + ["AIOHTTP_TRUST_ENV"]:
                     os.environ.pop(var, None)
+                    os.environ["NO_PROXY"] = no_proxy_val
+                    os.environ["no_proxy"] = no_proxy_val
                 get_litellm().aiohttp_trust_env = False
                 logger.info("🌐 代理已清除（直连模式，aiohttp_trust_env=False）")
 

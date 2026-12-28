@@ -102,7 +102,7 @@
     "chrome_path": {
       "type": "string",
       "description": "Chrome浏览器路径",
-      "default": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      "default": "C:\\Program Files\\ungoogled-chromium\\chrome.exe",
       "scope": "global",
       "level": "hidden"
     },
@@ -204,6 +204,14 @@
       "description": "长音频静音检测与切段使用的 GGUF 模型路径",
       "level": "developer",
       "default": "data/models/sensevoice/fsmn-vad.gguf",
+      "scope": "global"
+    },
+    "local_asr_remote_url": {
+      "type": "string",
+      "title": "远端 ASR 服务地址",
+      "description": "留空=使用本机 SenseVoice；填 http://192.168.1.3:8765 则把视频下载与转写交给 NAS 的 faster-whisper GPU 服务",
+      "level": "developer",
+      "default": "",
       "scope": "global"
     },
     "douyin_max_download_duration": {
@@ -400,8 +408,8 @@
   },
   "config": {
     "chrome_debug_port": 19223,
-    "chrome_path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "chrome_user_data_dir": "data/plugins/summary_plus/machine_bound/chrome_profile",
+    "chrome_path": "C:\\Program Files\\Citro Labs\\ego lite\\Application\\ego.exe",
+    "chrome_user_data_dir": "C:\\Users\\Administrator\\AppData\\Local\\Citro Labs\\ego lite\\User Data",
     "chrome_profile_dir": "Default",
     "page_load_timeout": 15,
     "webdriver_command_timeout_sec": 8,
@@ -412,12 +420,13 @@
     ],
     "sender_blacklist": [],
     "prompt_summary": "你是一名专业的新闻与活动内容总结助手。\n请严格按照以下固定格式输出内容，不要额外解释，不要输出与格式无关的内容：\n\n📖 一句话总结：\n（用简洁的一句话总结内容，概括时间、地点、主要事件或活动核心）\n\n🔑 关键要点：\n1. （要点一，必须包含时间或发生背景，最多30字）\n2. （要点二，必须是核心信息或重要细节，最多30字）\n3. （要点三，必须与结果、奖励、影响相关，最多30字）\n4. （要点四，补充相关数据或附加信息，最多30字）\n5. （要点五，提醒、扩展或额外重要信息，最多30字）\n\n🔑 额外规则\n\n格式中的 📖、🔑 必须保留。\n\n\"一句话总结\" 最多两句话，必须简明。\n\n\"关键要点\"始终保持 5条，编号从1到5。\n不允许出现「发生背景」「核心信息」等前缀说明，直接输出要点。\n不要输出“标签”部分，不要生成 #标签。\n\n不要生成解释性文字，不要在格式之外添加任何输出。\n\n如果信息不足，允许合理补全，但不能打破结构。",
-    "local_asr_enabled": false,
+    "local_asr_enabled": true,
     "local_asr_max_duration_minutes": 35,
     "local_asr_timeout_seconds": 600,
     "local_asr_runtime_path": "data/models/sensevoice/llama-funasr-sensevoice.exe",
     "local_asr_model_path": "data/models/sensevoice/sensevoice-small-f32.gguf",
     "local_asr_vad_path": "data/models/sensevoice/fsmn-vad.gguf",
+    "local_asr_remote_url": "http://192.168.1.3:8765",
     "douyin_max_download_duration": 120,
     "danmaku_font_size": 30,
     "danmaku_line_spacing": 1.2,

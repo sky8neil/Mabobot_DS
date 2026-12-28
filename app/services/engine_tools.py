@@ -37,7 +37,7 @@ def tool_catalog():
         {"name": "diagnostics__ping", "description": "Host capability verification probe.",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
         {"name": "search__web", "description": "Search public web sources without running model tools.",
-         "inputSchema": {"type": "object", "properties": {"queries": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4}}, "required": ["queries"], "additionalProperties": False}},
+         "inputSchema": {"type": "object", "properties": {"queries": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 2}}, "required": ["queries"], "additionalProperties": False}},
         {"name": "workspace__execute", "description": "Run a command inside this chat's isolated Linux sandbox (executed on the configured host sandbox endpoint; the workspace root is the virtual path /workspace). Authorized public HTTP(S) access uses a controlled proxy; private networking and host credentials are unavailable.",
          "inputSchema": {"type": "object", "properties": {"command": {"type": "string", "minLength": 1, "maxLength": 16000}}, "required": ["command"], "additionalProperties": False}},
         {"name": "workspace__read_file", "description": "Read UTF-8 text from an authorized workspace file; returns at most 64 KiB with a truncation marker.",
@@ -311,7 +311,10 @@ class HostToolSession:
             "Use the returned file paths for local processing. "
             "Files created under /workspace must first be staged with workspace__export. "
             "Use artifacts__list to find refs for files staged in this request. "
-            "No additional filesystem operation is needed for images exported with purpose=delivery."
+            "No additional filesystem operation is needed for images exported with purpose=delivery. "
+            "\n效率：把互不依赖的调用合并进同一次 tool_call（并行），不要一轮只调一个。 "
+            "search__web 每次最多 2 个 query；wx_browser__open 只打开必要的 1-3 个页面，能用 search 摘要解决就不要逐页打开。 "
+            "做 PPT/幻灯片：沙箱里已安装 python-pptx（python3 -c \"import pptx\" 可用），直接用 workspace__execute 运行 python3 脚本一次生成 .pptx 再 workspace__export；不要先做 HTML→PDF 试错，也不要重复 render_html/artifacts__list 复查。"
         )
 
     def _export_workspace_files(self, paths):

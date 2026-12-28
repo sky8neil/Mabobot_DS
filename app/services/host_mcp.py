@@ -1,9 +1,12 @@
 """Business MCP dispatch for a binding determined by its transport."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 from app.services.execution_contracts import ExecutionError, canonical, execution_context
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -74,5 +77,12 @@ class HostMCPDispatcher:
                     return {"content": content, "isError": False}
             return {"content": [{"type": "text", "text": canonical(result)}], "isError": False}
         except Exception as exc:
-            # Keep native requests and credential details out of host errors.
-            return self.error(str(exc) if isinstance(exc, ExecutionError) else "Tool input or execution failed")
+            # Keep native requests and credential details out of host errors,
+            # but do not swallow the model-visible tool errors (e.g. image tool
+            # validation messages) or hide the cause from the logs.
+            from app.services.codex_browser_tool import CodexBrowserToolError
+            logger.warning("host mcp tool %s failed: %s: %s", name, type(exc).__name__, exc,
+                           exc_info=not isinstance(exc, (ExecutionError, CodexBrowserToolError)))
+            if isinstance(exc, (ExecutionError, CodexBrowserToolError)):
+                return self.error(str(exc))
+            return self.error("Tool input or execution failed")

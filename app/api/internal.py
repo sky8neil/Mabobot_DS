@@ -426,7 +426,7 @@ async def test_websearch_connectivity():
         latency_ms = int((time.perf_counter() - started_at) * 1000)
         return {
             "status": "success",
-            "provider": "ddgs",
+            "provider": ("searxng" if service.searxng_url else "ddgs"),
             "ok": bool(results),
             "latency_ms": latency_ms,
             "result_count": len(results),
@@ -436,7 +436,7 @@ async def test_websearch_connectivity():
         latency_ms = int((time.perf_counter() - started_at) * 1000)
         return {
             "status": "error",
-            "provider": "ddgs",
+            "provider": ("searxng" if service.searxng_url else "ddgs"),
             "ok": False,
             "latency_ms": latency_ms,
             "message": f"{type(exc).__name__}: {str(exc)[:160]}",

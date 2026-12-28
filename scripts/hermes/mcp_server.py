@@ -26,7 +26,10 @@ def _error(message_id, text):
 
 
 def _forward(url, token, message):
-    body = json.dumps(message, ensure_ascii=False).encode("utf-8")
+    # Tool-call arguments can carry lone surrogates (mojibake from chat text);
+    # encoding with strict utf-8 raises UnicodeEncodeError and made the whole
+    # host MCP endpoint look "unavailable". Replace them instead of failing.
+    body = json.dumps(message, ensure_ascii=False).encode("utf-8", "replace")
     request = urllib.request.Request(
         url, data=body, method="POST",
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
@@ -38,6 +41,14 @@ def _forward(url, token, message):
 
 
 def main():
+    # Windows pipes default to the ANSI code page (gbk): reading Hermes' JSON-RPC
+    # and writing results back then dies with UnicodeEncodeError/DecodeError.
+    # Force UTF-8 with replacement so one odd character can never kill the bridge.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     url = os.environ.get("MABOBOT_HOST_MCP_URL", "").strip()
     token = os.environ.get("MABOBOT_HOST_MCP_TOKEN", "").strip()
     if not url or not token:

@@ -406,6 +406,9 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
                 )
             ),
         )
+        self.local_asr_remote_url = str(
+            get_config("local_asr_remote_url", plugin_name=plugin_name, default="") or ""
+        ).strip()
         def resolve_local_asr_path(config_key: str, default_path: str) -> str:
             configured = str(
                 get_config(config_key, plugin_name=plugin_name, default=default_path)
@@ -431,25 +434,32 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
             os.path.join("data", "models", "sensevoice", "fsmn-vad.gguf"),
         )
         if self.local_asr_enabled:
-            missing_asr_resources = [
-                path
-                for path in (
-                    self.local_asr_runtime_path,
-                    self.local_asr_model_path,
-                    self.local_asr_vad_path,
-                )
-                if not os.path.isfile(path)
-            ]
-            if missing_asr_resources:
-                self.logger.error(
-                    "❌ 本地 ASR 已启用，但资源不存在: %s",
-                    ", ".join(missing_asr_resources),
-                )
-            else:
+            if self.local_asr_remote_url:
                 self.logger.info(
-                    "🎙️ 本地 ASR 已启用: SenseVoice F32 / CPU AVX2, 最大时长=%s 分钟",
+                    "🎙️ 本地 ASR 已启用，走远端服务: %s, 最大时长=%s 分钟",
+                    self.local_asr_remote_url,
                     self.local_asr_max_duration_minutes,
                 )
+            else:
+                missing_asr_resources = [
+                    path
+                    for path in (
+                        self.local_asr_runtime_path,
+                        self.local_asr_model_path,
+                        self.local_asr_vad_path,
+                    )
+                    if not os.path.isfile(path)
+                ]
+                if missing_asr_resources:
+                    self.logger.error(
+                        "❌ 本地 ASR 已启用，但资源不存在: %s",
+                        ", ".join(missing_asr_resources),
+                    )
+                else:
+                    self.logger.info(
+                        "🎙️ 本地 ASR 已启用: SenseVoice F32 / CPU AVX2, 最大时长=%s 分钟",
+                        self.local_asr_max_duration_minutes,
+                    )
 
         # XHS settings
         self.xhs_max_download_duration = int(
@@ -1031,6 +1041,7 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
                 else None
             ),
             logger=self.logger,
+            remote_url=self.local_asr_remote_url,
         )
 
     def _douyin_transcribe_local(self, url: str) -> str:
@@ -1057,6 +1068,7 @@ class SummaryService(BrowserRuntimeMixin, MediaPipelineMixin, XiaohongshuMixin):
                     else None
                 ),
                 logger=self.logger,
+                remote_url=self.local_asr_remote_url,
             )
 
     def _bili_get_subtitles(self, url: str) -> Optional[str]:

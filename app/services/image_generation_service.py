@@ -255,7 +255,10 @@ def _request_body(channel, request, count):
             # Markup is an Images API capability, not a Responses tool parameter.
             raise ImageConfigError("标注输入需要 Images 接口")
         body = {**extras, "model": channel["response_model"], "input": [{"role": "user", "content": content}],
-                "tools": [tool], "tool_choice": {"type": "image_generation"}, "stream": stream, "store": False}
+                "tools": [tool], "stream": stream, "store": False}
+        # Official OpenAI accepts the object form; compatible gateways (e.g. grok/xAI) reject it.
+        if channel["provider"] == "openai":
+            body["tool_choice"] = {"type": "image_generation"}
         if request.actor and channel["provider"] == "openai":
             body["safety_identifier"] = hashlib.sha256(request.actor.encode()).hexdigest()
         return "/responses", {"json": body}
