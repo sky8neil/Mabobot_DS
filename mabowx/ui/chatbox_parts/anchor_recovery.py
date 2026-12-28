@@ -33,6 +33,26 @@ class _AnchorRecoveryMixin:
                 page[row_index] = parsed
                 visible_page[row_index] = parsed
 
+    def _visible_tail_at_bottom(self) -> bool:
+        """当前可见列表的最后一行是否已贴在视口底部。
+
+        返回最新位置超时（例如被未读条挡住底部确认）时用它判断能否继续读取
+        可见页，避免整轮恢复连可见页都拿不到。
+        """
+        try:
+            with ui_transaction(timeout=0.75, deadline=deadline_after(1.5)):
+                message_list = self.message_list
+                if message_list is None:
+                    return False
+                viewport = message_list.BoundingRectangle
+                bottom = int(getattr(viewport, "bottom", 0) or 0)
+                position = self._message_scroll_position()
+            if bottom <= 0 or not position or len(position) != 2:
+                return False
+            return int(position[-1][2]) <= bottom + 2
+        except Exception:
+            return False
+
     def _recover_messages_after_missing_anchor(
         self,
         *,
@@ -196,15 +216,25 @@ class _AnchorRecoveryMixin:
             # not lend the scanned historical clock (or the old live clock)
             # to an unverified viewport when returning from recovery.
             self._last_time, self._last_raw_time = "", ""
+            restore_failed = False
             try:
-                self._return_to_latest(wait_time=0.1, deadline=deadline)
-                poll_wait(deadline, max(0.12, float(settle_interval)))
-                with ui_transaction(timeout=0.75, deadline=deadline):
-                    final_visible = self.get_messages(
-                        resolve_group_senders=False, probe_avatar_direction=False, _require_complete=True,
-                    )
-                if isinstance(final_visible, _MessagePage):
-                    final_visible.deadline = deadline
+                try:
+                    self._return_to_latest(wait_time=0.1, deadline=deadline)
+                except Exception as exc:
+                    restore_failed = True
+                    result["status"] = "restore_error"
+                    result["restore_error"] = f"{type(exc).__name__}: {exc}"
+                    collection_ok = False
+                # 返回最新超时（常见于未读条挡住底部确认）时，只要尾行已经贴底，
+                # 仍读取当前可见页交给上层重建基线，避免整轮恢复拿不到可见页。
+                if not restore_failed or self._visible_tail_at_bottom():
+                    poll_wait(deadline, max(0.12, float(settle_interval)))
+                    with ui_transaction(timeout=0.75, deadline=deadline):
+                        final_visible = self.get_messages(
+                            resolve_group_senders=False, probe_avatar_direction=False, _require_complete=True,
+                        )
+                    if isinstance(final_visible, _MessagePage):
+                        final_visible.deadline = deadline
             except Exception as exc:
                 result["status"] = "restore_error"
                 result["restore_error"] = f"{type(exc).__name__}: {exc}"

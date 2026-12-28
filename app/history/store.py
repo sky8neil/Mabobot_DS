@@ -601,3 +601,60 @@ class ArchiveStore(MemberDirectory):
             if stream:
                 stream.close()
         (destination / "manifest.json").write_text(encode({"chat": chat, "coverage": "imported_sources_only", "shards": manifest}), encoding="utf-8")
+
+    def prune_before(self, cutoff: datetime) -> dict:
+        """按保留期清理档案：删除 occurred 早于 cutoff 的消息行 + 对应 raw 日志分片。
+
+        raw/<scope>/<YYYY-MM-DD>-*.jsonl 按「摄入日」命名，整片删除（粗粒度，等保留期到了才删）。
+        changes 表保留（游标稳定），aliases 跟随消息一起删。
+        """
+        if cutoff.tzinfo is None:
+            cutoff = cutoff.replace(tzinfo=timezone.utc)
+        cutoff_iso = cutoff.astimezone(timezone.utc).isoformat(timespec="microseconds")
+        cutoff_day = cutoff.astimezone(LOCAL_TZ).strftime("%Y-%m-%d")
+        stats = {"messages": 0, "aliases": 0, "shards": 0}
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._recover_if_needed(db)
+            rows = db.execute("SELECT seq, id FROM messages WHERE occurred < ?", (cutoff_iso,)).fetchall()
+            seqs = [row[0] for row in rows]
+            ids = [row[1] for row in rows]
+            for index in range(0, len(seqs), 500):
+                chunk = seqs[index:index + 500]
+                marks = ",".join("?" * len(chunk))
+                db.execute(f"DELETE FROM messages WHERE seq IN ({marks})", chunk)
+                if self.fts:
+                    db.execute(f"DELETE FROM message_fts WHERE rowid IN ({marks})", chunk)
+            for index in range(0, len(ids), 500):
+                chunk = ids[index:index + 500]
+                marks = ",".join("?" * len(chunk))
+                cursor = db.execute(f"DELETE FROM aliases WHERE message_id IN ({marks})", chunk)
+                stats["aliases"] += max(cursor.rowcount or 0, 0)
+            db.commit()
+            stats["messages"] = len(seqs)
+
+            raw_root = self.root / "raw"
+            if raw_root.is_dir():
+                for path in sorted(raw_root.glob("*/*.jsonl")):
+                    if path.name[:10] >= cutoff_day:
+                        continue
+                    relative = path.relative_to(self.root).as_posix()
+                    try:
+                        path.unlink()
+                    except OSError:
+                        continue
+                    db.execute("DELETE FROM journal_files WHERE path=?", (relative,))
+                    stats["shards"] += 1
+                db.commit()
+                for folder in raw_root.iterdir():
+                    try:
+                        folder.rmdir()
+                    except OSError:
+                        pass
+            if stats["messages"] or stats["shards"]:
+                try:
+                    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    db.execute("VACUUM")
+                except sqlite3.Error:
+                    pass
+        return stats

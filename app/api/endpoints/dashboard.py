@@ -1209,6 +1209,22 @@ def _timeline_from_dashboard_events(items: List[Dict[str, Any]]) -> None:
         })
 
 
+def _timeline_from_listener_online(items: List[Dict[str, Any]]) -> None:
+    for event in get_recent_events(limit=10, event_types=["listener_online"]):
+        payload = event.get("payload") or {}
+        chat_name = str(payload.get("chat_name") or "").strip()
+        detail = str(payload.get("detail") or "").strip()
+        items.append({
+            "id": f"listener:{event.get('id')}", "source": "system", "status": "success", "active": False,
+            "kind": "system", "level": "success",
+            "title": "已重新上线",
+            "detail": detail or "监听已自动恢复，新消息继续投递",
+            "chat_name": chat_name or None,
+            "at": _event_time(event.get("timestamp")),
+            "action": None,
+        })
+
+
 def _timeline_from_audit(items: List[Dict[str, Any]]) -> None:
     try:
         from app.services.runtime_operations import get_runtime_operation_service
@@ -1270,6 +1286,10 @@ def get_dashboard_events(limit: int = Query(40, ge=5, le=100)) -> Dict[str, Any]
         _timeline_from_dashboard_events(items)
     except Exception:
         logger.debug("读取判决事件失败", exc_info=True)
+    try:
+        _timeline_from_listener_online(items)
+    except Exception:
+        logger.debug("读取监听上线事件失败", exc_info=True)
     _timeline_from_audit(items)
     _timeline_from_llm_failures(items)
     items = sorted((i for i in items if i.get("at")), key=lambda i: i["at"], reverse=True)

@@ -21,7 +21,8 @@ from app.utils.source_message_policy import event_is_fresh
 logger = logging.getLogger(__name__)
 PREFETCH_CONTEXT_KEY = "quote_image_prefetch"
 QUOTE_PREFETCH_TIMEOUT = 135
-IMAGE_PREFETCH_TIMEOUT = 15
+# 允许 4 次尝试（5/6/10/13 秒）+ 间隔（微信管理器里单次尝试按时限表逐次加码）
+IMAGE_PREFETCH_TIMEOUT = 40
 
 
 def capture_quote_image(wx, chat, bridge_key):

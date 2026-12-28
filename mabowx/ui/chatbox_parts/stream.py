@@ -23,6 +23,7 @@ from .anchors import (
     control_anchor_token,
     diff_new_messages,
     filter_recent_signatures,
+    find_control_snapshot_overlap,
     message_anchor_signature,
     _message_control_token,
     message_signature,
@@ -32,6 +33,35 @@ from .anchors import (
     messages_after_previous_overlap,
 )
 from .controls import _chat_read
+
+
+def _append_listener_online_event(chat_name: str) -> None:
+    """把「已重新上线」写入后台概览的事件时间线（logs/dashboard_events.jsonl）。"""
+    try:
+        import json
+        import os
+        import uuid
+        from pathlib import Path
+
+        log_dir = os.environ.get("MABOBOT_LOG_DIR")
+        if log_dir:
+            events_file = Path(log_dir) / "dashboard_events.jsonl"
+        else:
+            events_file = Path(__file__).resolve().parents[3] / "logs" / "dashboard_events.jsonl"
+        event = {
+            "id": uuid.uuid4().hex,
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "event_type": "listener_online",
+            "payload": {
+                "chat_name": chat_name,
+                "detail": "监听已自动恢复，新消息继续投递",
+            },
+        }
+        events_file.parent.mkdir(parents=True, exist_ok=True)
+        with events_file.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
 _DeliveryVisibilityCheck = Callable[[bool], bool | tuple[bool, bool]]
@@ -395,6 +425,29 @@ class _StreamMixin:
                     f"chat={self.who!r} failures={self._anchor_recovery_failures} "
                     f"retry_in_sec={self._anchor_retry_in():.1f} metrics={recovery_result}"
                 )
+                if self._anchor_recovery_failures >= ANCHOR_RECOVERY_MAX_FAILURES and final_visible:
+                    failures = self._anchor_recovery_failures
+                    overlap = find_control_snapshot_overlap(
+                        tuple(_message_control_token(m) for m in final_visible),
+                        self._visible_control_snapshot,
+                    )
+                    if overlap is not None:
+                        # 只交付与旧基线最后一条重叠项之后的消息，避免把整页旧消息重复投递
+                        fresh = list(final_visible[overlap[1] + 1:])
+                    else:
+                        fresh, _, _ = diff_new_messages(
+                            final_visible, self._used_msg_ids, self._last_signatures,
+                        )
+                    self._adopt_visible_baseline(final_visible)
+                    recovered_baseline = True
+                    visible_messages = final_visible
+                    messages = list(fresh)
+                    wxlog.warning(
+                        "消息尾锚点连续恢复失败，重建交付基线: "
+                        f"chat={self.who!r} failures={failures} overlap={overlap} fresh={len(messages)}"
+                    )
+                    wxlog.warning(f"已重新上线: chat={self.who!r} failures={failures} fresh={len(messages)}")
+                    _append_listener_online_event(str(self.who or ""))
 
         if self._last_anchor_missing and not recovered_baseline:
             return []

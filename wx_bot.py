@@ -1529,6 +1529,17 @@ def _submit_inbound_stage(pool, operation, *args):
         raise CallbackRetry(str(exc), resume=partial(_submit_inbound_stage, pool, operation, *args)) from exc
 
 
+def _recall_actor_name(content: str) -> str:
+    """从“xxx 撤回了一条消息”里提取撤回者的昵称。"""
+    text = str(content or "").strip()
+    marker = "撤回了一条消息"
+    index = text.rfind(marker)
+    if index > 0:
+        text = text[:index]
+    text = text.strip().strip("\"'“”‘’「」").strip()
+    return text or "系统"
+
+
 def message_callback(msg, chat, *, _listener_active=None):
     """Return an acknowledgement future while the listener retains the queue head."""
     if not processing.allowed(_processing_generation):
@@ -1539,8 +1550,13 @@ def message_callback(msg, chat, *, _listener_active=None):
     if message_attr == 'self':
         return
 
-    # 普通系统消息不进入业务层；结构化的“拍一拍”是唯一例外。
-    if message_attr != 'friend' and not is_tickle:
+    # 普通系统消息不进入业务层；“拍一拍”和“撤回了一条消息”是例外。
+    is_recall = (
+        message_attr == 'system'
+        and str(getattr(msg, 'type', '') or '') == 'system'
+        and '撤回了一条消息' in str(getattr(msg, 'content', '') or '')
+    )
+    if message_attr != 'friend' and not is_tickle and not is_recall:
         return
 
     # 获取聊天名称
@@ -1555,6 +1571,8 @@ def message_callback(msg, chat, *, _listener_active=None):
         if is_tickle
         else str(getattr(msg, "sender", "") or "").strip()
     )
+    if is_recall and not sender_name:
+        sender_name = _recall_actor_name(getattr(msg, "content", ""))
 
     if _is_sender_blacklisted_for_chat(chat_name, sender_name):
         logger.info("🚫 Sender 命中群/用户级黑名单，跳过所有插件处理: chat='%s' sender='%s'", chat_name, sender_name)
@@ -2682,8 +2700,8 @@ def download_image_message():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("图片预取已超过下载预算")
-                with background_ui_polling():
-                    file_path = msg.download(timeout=remaining, guarded_clipboard_mode=resolve_preserve_mode())
+                # 图片下载走默认（高）UI 锁优先级，避免被尾锚点恢复等后台轮询占锁拖慢
+                file_path = msg.download(timeout=remaining, guarded_clipboard_mode=resolve_preserve_mode())
         logger.info("Download completed, result: %s", file_path)
         if isinstance(file_path, dict):
             raise RuntimeError(str(file_path.get("message") or file_path))

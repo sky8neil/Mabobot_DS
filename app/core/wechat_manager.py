@@ -30,6 +30,9 @@ CONNECTION_MONITOR_INTERVAL_SEC = 5
 CONNECTION_FAILURE_THRESHOLD = 3
 CONNECTION_RECOVERY_THRESHOLD = 2
 TEXT_SEND_API_TIMEOUT_SEC = 30
+# 图片预取：按 5/6/10/13 秒逐次尝试，共 4 次（3 次重试）。
+IMAGE_PREFETCH_ATTEMPT_TIMEOUTS = (5.0, 6.0, 10.0, 13.0)
+IMAGE_PREFETCH_RETRY_DELAY = 0.8
 
 
 def _trace_headers(fallback: Optional[str] = None) -> Dict[str, str]:
@@ -915,24 +918,31 @@ class WeChatManager:
         """Use a total budget for prefetch, or one regular request with an explicit timeout."""
         payload = {"chat_name": chat_name, "message_id": message_id}
         if prefetch_timeout is not None:
-            if not math.isfinite(prefetch_timeout) or not 0 < prefetch_timeout <= 30:
+            if not math.isfinite(prefetch_timeout) or not 0 < prefetch_timeout <= 60:
                 return ImageDownloadResult(error_code="invalid_prefetch_timeout", message="无效的图片预取时限")
             deadline = time.monotonic() + prefetch_timeout
-            for short_delay in (0.8, 1.5, None):
+            last_result = None
+            attempts = len(IMAGE_PREFETCH_ATTEMPT_TIMEOUTS)
+            for attempt in range(attempts):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                result = self._request_image_download({**payload, "prefetch_timeout": remaining}, remaining)
-                if not result.retryable or short_delay is None:
+                attempt_timeout = min(IMAGE_PREFETCH_ATTEMPT_TIMEOUTS[attempt], remaining)
+                result = self._request_image_download(
+                    {**payload, "prefetch_timeout": attempt_timeout}, attempt_timeout + 1.0,
+                )
+                last_result = result
+                if (not result.retryable or result.http_status == 409
+                        or attempt >= attempts - 1):
                     return result
-                delay = result.retry_after if result.retry_after is not None else short_delay
+                delay = IMAGE_PREFETCH_RETRY_DELAY
                 if time.monotonic() + delay >= deadline or (can_retry is not None and not can_retry()):
                     return result
                 time.sleep(delay)
                 if can_retry is not None and not can_retry():
                     return result
-            return ImageDownloadResult(error_code="image_download_timeout", retryable=True,
-                                       message="图片预取超时")
+            return last_result or ImageDownloadResult(error_code="image_download_timeout", retryable=True,
+                                                      message="图片预取超时")
 
         timeouts = (timeout,) if timeout is not None else (30, 90)
         for index, request_timeout in enumerate(timeouts):

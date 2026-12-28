@@ -328,14 +328,9 @@ class ImageMessage(HumanMessage):
             guarded_clipboard_mode = "strict"
 
         def finish(source):
-            def verify(path):
-                media_event("verify_downloaded_file")
-                try:
-                    self._verify_downloaded_path(path)
-                finally:
-                    self._last_media_candidate_path = str(source)
-
-            path = _copy_media_file(source, dir_path, deadline=deadline, verify=verify)
+            # 撤回抢图优先：复制到目标目录就收下，不做像素级身份校验
+            # （校验在预算紧张时会把已复制好的文件拖到超时，导致整次尝试白干）
+            path = _copy_media_file(source, dir_path, deadline=deadline)
             self._last_media_candidate_path = str(path)
             return path
 

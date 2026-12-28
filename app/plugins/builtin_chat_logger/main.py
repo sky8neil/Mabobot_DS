@@ -59,7 +59,41 @@ class ChatLoggerPlugin:
         if kind == "file" and row_id and self.is_attachment_path_enabled(chat_id=(event.context or {}).get("chat_id")):
             self._save_attachment(data["chat_name"], row_id, str(data.get("file_path") or ""),
                                   str(data.get("file_name") or ""))
+        elif kind == "system" and "撤回了一条消息" in str(data.get("message") or ""):
+            actor = str(data.get("sender") or "").strip()
+            if not actor or actor == "系统":
+                # 系统消息的 sender 可能只写“系统”/空，名字在正文里：`"笑而不曰" 撤回了一条消息`
+                actor = str(data.get("message") or "").split("撤回了一条消息", 1)[0].strip().strip('"').strip("“”").strip()
+            self._mark_recalled(data["chat_name"], actor)
         return False
+
+    def _mark_recalled(self, chat_name: str, actor: str) -> None:
+        """把最近 5 分钟内同一发送者的最新一条消息标记为已撤回（只加标记，不删除原记录）。"""
+        actor = str(actor or "").strip()
+        if not chat_name or not actor or actor == "系统":
+            return
+        try:
+            import json as _json
+            from datetime import datetime as _dt, timezone as _tz
+            store = self.chat_log_manager.archive
+            with store.connection() as db:
+                row = db.execute(
+                    "SELECT id, payload FROM messages WHERE chat=? AND deleted=0 AND kind<>'system' "
+                    "AND sender=? AND datetime(occurred) >= datetime('now', '-5 minutes') "
+                    "ORDER BY seq DESC LIMIT 1",
+                    (chat_name, actor)).fetchone()
+            if row is None:
+                return
+            payload = _json.loads(row["payload"])
+            metadata = dict(payload.get("metadata") or {})
+            if metadata.get("recalled"):
+                return
+            metadata["recalled"] = True
+            metadata["recalled_at"] = _dt.now(_tz.utc).isoformat()
+            store.revise(chat_name, row["id"], metadata=metadata)
+            logger.info("📝 已标记撤回消息: chat=%s sender=%s message_id=%s", chat_name, actor, row["id"])
+        except Exception:
+            logger.exception("标记撤回消息失败: chat=%s actor=%s", chat_name, actor)
 
     @ScopedConfigAttribute
     def log_message_types(self):
@@ -143,22 +177,41 @@ class ChatLoggerPlugin:
                     max_days=self.max_log_days,
                     max_size_mb=self.max_log_size_mb
                 )
+                self.chat_log_manager.cleanup_archive_media(
+                    max_age_hours=float(os.getenv("MABOBOT_ARCHIVE_MEDIA_RETENTION_HOURS", "24") or 24)
+                )
+                self.chat_log_manager.cleanup_archive_messages(
+                    max_age_days=float(os.getenv("MABOBOT_ARCHIVE_MESSAGE_RETENTION_DAYS", "40") or 40)
+                )
             except Exception as e:
                 logger.error(f"📝 首次清理任务异常: {e}")
 
+            hours = 0
             while self._cleanup_thread_started:
                 try:
-                    # 每 24 小时运行一次
-                    # 为避免阻塞，我们可以分段 sleep
-                    for _ in range(24 * 60): # 24小时 * 60分钟
+                    # 每小时检查一次归档原图保留期（默认 24 小时）
+                    for _ in range(60):
                         if not self._cleanup_thread_started:
                             return
                         time.sleep(60)
-
-                    self.chat_log_manager.cleanup_logs(
-                        max_days=self.max_log_days,
-                        max_size_mb=self.max_log_size_mb
-                    )
+                    try:
+                        retention = float(os.getenv("MABOBOT_ARCHIVE_MEDIA_RETENTION_HOURS", "24") or 24)
+                        removed = self.chat_log_manager.cleanup_archive_media(max_age_hours=retention)
+                        if removed:
+                            logger.info(f"📝 归档原图过期清理: 删除 {removed} 个文件")
+                    except Exception as e:
+                        logger.error(f"📝 归档原图清理异常: {e}")
+                    hours += 1
+                    if hours >= 24:
+                        hours = 0
+                        # 每 24 小时运行一次日志清理
+                        self.chat_log_manager.cleanup_logs(
+                            max_days=self.max_log_days,
+                            max_size_mb=self.max_log_size_mb
+                        )
+                        self.chat_log_manager.cleanup_archive_messages(
+                            max_age_days=float(os.getenv("MABOBOT_ARCHIVE_MESSAGE_RETENTION_DAYS", "40") or 40)
+                        )
                 except Exception as e:
                     logger.error(f"📝 定期清理任务异常: {e}")
 

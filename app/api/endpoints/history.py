@@ -1,9 +1,11 @@
 """Administration of raw chat archives, using the existing managed-user scope."""
 import json
+from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -18,6 +20,24 @@ router = APIRouter()
 def display_content(row):
     """Include saved observations and paths; the UI renders corrections separately."""
     return message_content({**row, "correction": None})
+
+
+def attachment_file_of(row):
+    """Return the archived media path when the attachment is ready and lives under media/."""
+    attachment = (row.get("metadata") or {}).get("attachment") or {}
+    if attachment.get("status") != "ready":
+        return None
+    raw = str(attachment.get("path") or "").strip()
+    if not raw:
+        return None
+    try:
+        path = Path(raw).resolve()
+        media_root = (Path(get_archive().root) / "media").resolve()
+    except OSError:
+        return None
+    if media_root not in path.parents or not path.is_file():
+        return None
+    return path
 
 
 class MemberEdit(BaseModel):
@@ -85,7 +105,9 @@ def browse(user_id: int, query: str = Query("", max_length=200), sender: str = Q
             messages.append({"id": identity, "sender": row["sender"], "time": row.get("time") or row["occurred_at"],
                              "content": content[:600], "truncated": len(content) > 600,
                              "kind": row.get("message_type") or "text", "is_bot": bool(row.get("is_bot")),
-                             "evidence_only": bool(row.get("evidence_only")), "corrected": bool(row.get("correction"))})
+                             "evidence_only": bool(row.get("evidence_only")), "corrected": bool(row.get("correction")),
+                             "has_image": attachment_file_of(row) is not None,
+                             "recalled": bool((row.get("metadata") or {}).get("recalled"))})
     return {**result, "chat": chat, "messages": messages, "summary": store.coverage(chat),
             "coverage_notice": "日期范围表示已保存记录的起止时间，不能证明期间完整。补充日志证据可能缺少元数据或与原始记录重叠。"}
 
@@ -127,7 +149,26 @@ def detail(user_id: int, message_id: str, offset: int = Query(0, ge=0), db: Sess
         text = display_content(row)
         row["content"] = text[start:start + 16000]
         row["next_offset"] = start + 16000 if start + 16000 < len(text) else None
+        row["has_image"] = attachment_file_of(row) is not None
+        row["recalled"] = bool((row.get("metadata") or {}).get("recalled"))
     return {"messages": rows}
+
+
+@router.get("/users/{user_id}/messages/{message_id}/attachment")
+def message_attachment(user_id: int, message_id: str, db: Session = Depends(base.get_db)):
+    rows = get_archive().read(chat_for(user_id, db), message_id)
+    if not rows:
+        raise HTTPException(404, "Message not found")
+    path = attachment_file_of(rows[0])
+    if path is None:
+        raise HTTPException(404, "附件未归档或已过期")
+    attachment = (rows[0].get("metadata") or {}).get("attachment") or {}
+    name = str(attachment.get("name") or path.name)
+    return FileResponse(path, headers={
+        "Content-Disposition": f"inline; filename*=UTF-8''{quote(name)}",
+        "Cache-Control": "private, max-age=300",
+    })
+
 
 
 class Revision(BaseModel):

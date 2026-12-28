@@ -52,6 +52,11 @@ class WeChatMonitorService:
         self.last_blocked_listeners = []
         self.last_missing_listeners = []
 
+        # 消息交付持续受阻（例如尾锚点消息被撤回）时，重建该聊天的监听窗口。
+        self.blocked_listener_restart_after_sec = 90.0
+        self.blocked_listener_restart_cooldown_sec = 300.0
+        self._blocked_listener_state = {}
+
         # 缺失监听使用与管理页“恢复监听”相同的 add_listen_chat 入口恢复。
         # 单个聊天失败后独立退避，避免持续故障时每 30 秒反复抢占微信 UI。
         self.listener_auto_recovery_enabled = True
@@ -421,8 +426,9 @@ class WeChatMonitorService:
                 self.logger.warning("⚠️ 监听线程存活但消息交付受阻: %s; recovery=%s",
                                     blocked, {name: diagnostics.get(name) for name in blocked})
             elif self.last_blocked_listeners:
-                self.logger.info("✅ 消息交付恢复: %s", self.last_blocked_listeners)
+                self.logger.info("✅ 已重新上线: %s", self.last_blocked_listeners)
         self.last_blocked_listeners = blocked
+        self._maybe_restart_blocked_listeners(blocked)
         current_listener_status = "degraded" if unresolved or blocked else "healthy"
 
         if self.last_listener_status != current_listener_status:
@@ -431,6 +437,32 @@ class WeChatMonitorService:
             elif not blocked:
                 self.logger.info("✅ 监听健康检查正常")
             self.last_listener_status = current_listener_status
+
+    def _maybe_restart_blocked_listeners(self, blocked: list[str]) -> None:
+        """消息交付持续受阻时重建监听窗口（关闭并重开聊天窗口，重置交付基线）。"""
+        now = time.time()
+        blocked_set = set(blocked)
+        for chat_name in list(self._blocked_listener_state):
+            if chat_name not in blocked_set:
+                self._blocked_listener_state.pop(chat_name, None)
+        if not self.wechat_manager:
+            return
+        for chat_name in blocked:
+            state = self._blocked_listener_state.setdefault(chat_name, {"since": now, "last_restart": 0.0})
+            blocked_for = now - float(state.get("since") or now)
+            if blocked_for < self.blocked_listener_restart_after_sec:
+                continue
+            if now - float(state.get("last_restart") or 0.0) < self.blocked_listener_restart_cooldown_sec:
+                continue
+            state["last_restart"] = now
+            self.logger.warning("🔧 消息交付受阻超过 %.0fs，重建监听窗口: chat=%s", blocked_for, chat_name)
+            try:
+                self.wechat_manager.remove_listen_chat(chat_name)
+                time.sleep(1.0)
+                ok = self.wechat_manager.add_listen_chat(chat_name)
+                self.logger.info("🔧 监听窗口重建%s: chat=%s", "成功" if ok else "失败", chat_name)
+            except Exception as exc:
+                self.logger.error("🔧 监听窗口重建异常: chat=%s error=%s", chat_name, exc)
 
     def get_status(self) -> dict:
         """获取监控服务状态"""

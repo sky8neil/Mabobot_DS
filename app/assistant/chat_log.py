@@ -818,3 +818,38 @@ class ChatLogManager:
                 logger.error(f"❌ 清理日志文件出错 {log_path.name}: {e}")
 
         logger.info(f"✅ 聊天记录清理任务结束，共清理了 {count} 个文件")
+
+
+    def cleanup_archive_media(self, max_age_hours: float = 24.0) -> int:
+        """删除超过保留期的归档原图（data/chat_archive/media/<chat_hash>/<sha>.<ext>）。"""
+        media_root = Path(self.archive.root) / "media"
+        if not media_root.is_dir():
+            return 0
+        cutoff = time.time() - max(0.0, float(max_age_hours)) * 3600.0
+        removed = 0
+        for folder in media_root.iterdir():
+            if not folder.is_dir():
+                continue
+            for path in folder.iterdir():
+                try:
+                    if path.is_file() and path.stat().st_mtime < cutoff:
+                        path.unlink()
+                        removed += 1
+                except OSError as exc:
+                    logger.warning(f"⚠️ 归档原图清理失败 {path.name}: {exc}")
+        return removed
+
+    def cleanup_archive_messages(self, max_age_days: float = 40.0) -> dict:
+        """删除超过保留期的聊天档案消息（索引行 + raw 日志分片）。"""
+        days = max(0.0, float(max_age_days))
+        if days <= 0:
+            return {"messages": 0, "aliases": 0, "shards": 0}
+        from datetime import timedelta
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        stats = self.archive.prune_before(cutoff)
+        if stats.get("messages") or stats.get("shards"):
+            logger.info(
+                "📝 归档消息过期清理: 删除消息 %s 条, 别名 %s 条, raw 分片 %s 个",
+                stats.get("messages"), stats.get("aliases"), stats.get("shards"),
+            )
+        return stats
