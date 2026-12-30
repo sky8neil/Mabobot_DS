@@ -105,7 +105,7 @@ def _wall_slots(rule, after, *, forward):
         minutes = range(start, end + int(rule.get("include_end", False)), rule["seconds"] // 60)
     else:
         minutes = [_clock(t) for t in rule.get("times", [rule.get("time")])]
-    for offset in (range(-1, 9) if forward else range(0, -10, -1)):
+    for offset in (range(-1, 17) if forward else range(1, -18, -1)):
         day = date + timedelta(days=offset)
         if rule.get("start_date") and day < _date(rule["start_date"]):
             continue
