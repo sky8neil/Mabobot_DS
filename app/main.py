@@ -654,6 +654,12 @@ async def lifespan(app: FastAPI):
         except Exception:
             logger.exception("Codex update monitor could not start")
 
+        try:
+            from app.assistant import direct_video
+            direct_video.start_cleanup()
+        except Exception as e:
+            logger.warning("Direct video cleanup startup failed: %s", e)
+
         logger.info("Application startup completed")
         asyncio.get_running_loop().call_soon(start_litellm_warmup)
 

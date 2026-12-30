@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -171,42 +173,123 @@ def generate(
     return generate_video(config, request, output_dir)
 
 
-def _cleanup_once() -> None:
+_DELIVERY_STATE_FILE = ".delivery.json"
+_DELIVERY_STATE_TMP = ".delivery.json.tmp"
+_FRAGMENT_TTL_SECONDS = 3600.0
+_PENDING_CONFIRM_TTL_SECONDS = 48 * 3600.0
+_FAILED_TTL_SECONDS = 24 * 3600.0
+_CLEANUP_MAX_INTERVAL_SECONDS = 600.0
+
+
+def _write_delivery_state(directory: Path, state: dict) -> None:
     try:
-        retention_hours = float(read_settings().get("retention_hours") or 12)
+        directory.mkdir(parents=True, exist_ok=True)
+        tmp_path = directory / _DELIVERY_STATE_TMP
+        tmp_path.write_text(
+            json.dumps(state, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, directory / _DELIVERY_STATE_FILE)
+    except Exception as exc:
+        logger.warning("写入视频交付状态失败: path=%s error=%s", directory, exc)
+
+
+def _read_delivery_state(directory: Path) -> dict | None:
+    state_path = directory / _DELIVERY_STATE_FILE
+    try:
+        raw = state_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
     except Exception:
-        retention_hours = 12.0
-    cutoff = time.time() - retention_hours * 3600.0
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _remove_video_dir(directory: Path) -> bool:
+    try:
+        shutil.rmtree(directory)
+        return True
+    except Exception as exc:
+        logger.warning("删除视频目录失败: path=%s error=%s", directory, exc)
+        return False
+
+
+def _cleanup_once() -> float | None:
+    """Clean expired video task directories, returning the next deletion deadline."""
+    now = time.time()
+    next_deadline: float | None = None
     if not OUTPUT_ROOT.exists():
-        return
-    for subdir in OUTPUT_ROOT.iterdir():
+        return None
+    for directory in OUTPUT_ROOT.iterdir():
         try:
-            if not subdir.is_dir():
+            if not directory.is_dir() or directory.name.endswith(".tmp"):
                 continue
-            entries = list(subdir.rglob("*"))
-            for item in entries:
+            state = _read_delivery_state(directory)
+            if state is None:
                 try:
-                    if item.is_file() and item.stat().st_mtime < cutoff:
-                        item.unlink()
+                    mtime = directory.stat().st_mtime
                 except OSError as exc:
-                    logger.warning("删除过期视频失败: path=%s error=%s", item, exc)
-            directories = [item for item in entries if item.is_dir()] + [subdir]
-            for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
+                    logger.warning("读取视频目录时间失败: path=%s error=%s", directory, exc)
+                    continue
+                deadline = mtime + _FRAGMENT_TTL_SECONDS
+                if now > deadline:
+                    _remove_video_dir(directory)
+                else:
+                    next_deadline = deadline if next_deadline is None else min(next_deadline, deadline)
+                continue
+            status = state.get("status")
+            try:
+                sent_at = float(state.get("sent_at"))
+            except (TypeError, ValueError):
+                sent_at = None
+            if status == "sent":
                 try:
-                    directory.rmdir()
-                except OSError:
-                    pass
-        except Exception:
-            logger.exception("清理视频目录失败: path=%s", subdir)
+                    delete_after = float(state.get("delete_after"))
+                except (TypeError, ValueError):
+                    logger.warning("视频交付状态缺少有效 delete_after: path=%s", directory)
+                    continue
+                if now >= delete_after:
+                    _remove_video_dir(directory)
+                else:
+                    next_deadline = delete_after if next_deadline is None else min(next_deadline, delete_after)
+            elif status == "pending_confirm":
+                if sent_at is None:
+                    logger.warning("视频交付状态缺少有效 sent_at: path=%s", directory)
+                    continue
+                deadline = sent_at + _PENDING_CONFIRM_TTL_SECONDS
+                if now >= deadline:
+                    logger.info("删除未确认交付的视频残留: path=%s", directory)
+                    _remove_video_dir(directory)
+                else:
+                    next_deadline = deadline if next_deadline is None else min(next_deadline, deadline)
+            elif status in {"failed", "generate_failed"}:
+                if sent_at is None:
+                    logger.warning("视频交付状态缺少有效 sent_at: path=%s", directory)
+                    continue
+                deadline = sent_at + _FAILED_TTL_SECONDS
+                if now >= deadline:
+                    _remove_video_dir(directory)
+                else:
+                    next_deadline = deadline if next_deadline is None else min(next_deadline, deadline)
+            else:
+                logger.warning("未知视频交付状态，跳过清理: path=%s status=%s", directory, status)
+        except Exception as exc:
+            logger.warning("清理视频目录失败: path=%s error=%s", directory, exc)
+    return next_deadline
 
 
 def _cleanup_loop() -> None:
-    while True:
+    while not _SHUTDOWN.is_set():
+        next_deadline = None
         try:
-            _cleanup_once()
+            next_deadline = _cleanup_once()
         except Exception:
             logger.exception("直连视频清理循环失败")
-        time.sleep(600)
+        if _SHUTDOWN.is_set():
+            break
+        timeout = _CLEANUP_MAX_INTERVAL_SECONDS
+        if next_deadline is not None:
+            timeout = max(1.0, min(_CLEANUP_MAX_INTERVAL_SECONDS, next_deadline - time.time()))
+        _SHUTDOWN.wait(timeout)
 
 
 def _ensure_cleanup_thread() -> None:
@@ -220,6 +303,10 @@ def _ensure_cleanup_thread() -> None:
             name="direct-video-cleanup",
             daemon=True,
         ).start()
+
+
+def start_cleanup() -> None:
+    _ensure_cleanup_thread()
 
 
 def _send_message_safe(wx_manager, chat_name: str, text: str) -> None:
@@ -264,13 +351,42 @@ def _deliver_video(job: VideoJob, path: Path) -> None:
     if not isinstance(result, FileSendResult):
         result = FileSendResult.from_receipt(result, paths)
     state = result.state
+    directory = path.parent
+    common = {
+        "file": path.name,
+        "chat": chat_name,
+        "request_id": result.request_id,
+        "receipt_state": state,
+    }
     if state in {"confirmed", "submitted"}:
+        sent_at = time.time()
+        try:
+            retention_hours = float(job.config.get("retention_hours") or 12)
+        except (TypeError, ValueError):
+            retention_hours = 12.0
+        _write_delivery_state(
+            directory,
+            {
+                "status": "sent",
+                "sent_at": sent_at,
+                "delete_after": sent_at + retention_hours * 3600.0,
+                **common,
+            },
+        )
         logger.info(
             "直连视频已发送: chat=%s state=%s request_id=%s path=%s",
             chat_name, state, result.request_id, path,
         )
         return
     if state in {"uncertain", "partial"}:
+        _write_delivery_state(
+            directory,
+            {
+                "status": "pending_confirm",
+                "sent_at": time.time(),
+                **common,
+            },
+        )
         logger.warning(
             "直连视频发送回执未确认: chat=%s state=%s request_id=%s code=%s path=%s",
             chat_name, state, result.request_id, result.error_code, path,
@@ -281,6 +397,14 @@ def _deliver_video(job: VideoJob, path: Path) -> None:
             "视频已提交到微信，但还没拿到确认回执，请先看聊天窗口，不要重复生成",
         )
         return
+    _write_delivery_state(
+        directory,
+        {
+            "status": "failed",
+            "sent_at": time.time(),
+            **common,
+        },
+    )
     logger.warning(
         "直连视频发送失败: chat=%s state=%s request_id=%s code=%s path=%s",
         chat_name, state, result.request_id, result.error_code, path,
@@ -321,16 +445,31 @@ def _run_job(job: VideoJob, *, has_slot: bool = False) -> None:
             path = generate_video(config, request, output_dir)
         except Exception as exc:
             logger.exception("直连视频生成失败: chat=%s", job.chat_name)
+            _write_delivery_state(
+                output_dir,
+                {
+                    "status": "generate_failed",
+                    "sent_at": time.time(),
+                    "chat": job.chat_name,
+                },
+            )
             _send_message_safe(job.wx_manager, job.chat_name, f"视频生成失败：{str(exc)[:180]}")
             return
         try:
-            try:
-                os.utime(path, None)
-            except OSError:
-                logger.debug("更新视频时间戳失败: path=%s", path)
             _deliver_video(job, path)
         except Exception as exc:
             logger.exception("直连视频发送失败: chat=%s", job.chat_name)
+            _write_delivery_state(
+                path.parent,
+                {
+                    "status": "failed",
+                    "sent_at": time.time(),
+                    "file": path.name,
+                    "chat": job.chat_name,
+                    "request_id": None,
+                    "receipt_state": "exception",
+                },
+            )
             _send_message_safe(
                 job.wx_manager,
                 job.chat_name,
