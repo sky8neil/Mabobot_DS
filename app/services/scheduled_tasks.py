@@ -1,11 +1,8 @@
 """Durable task definitions, versioned edits and atomic scheduling admission."""
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 import json
-import logging
 import os
 import sqlite3
 import threading
@@ -13,8 +10,6 @@ import time
 import uuid
 
 from app.services.schedule_rules import describe, display_time, instant, latest_fire, next_fire, preview, validate_schedule
-
-logger = logging.getLogger(__name__)
 
 
 class ScheduleError(ValueError):
@@ -715,19 +710,7 @@ class ScheduledTaskService:
                     status, error = "skipped", "上次执行尚未结束，本次不重叠执行"
                 self._insert_run(db, row, scheduled_at, f"scheduled:{scheduled_at:.6f}", "scheduled", status=status, error=error)
                 due = next_fire(rule, now, definition.get("next_exception"))
-                status = "active"
-                if due is None:
-                    ended = rule["kind"] == "once"
-                    if not ended and rule.get("end_date"):
-                        local_date = datetime.fromtimestamp(now, ZoneInfo(rule["timezone"])).strftime("%Y-%m-%d")
-                        ended = local_date > rule["end_date"]
-                    if ended:
-                        status = "completed"
-                    else:
-                        due = now + 3600
-                        logger.warning("规则 %s 在时区 %s 未找到下一个触发时间，将于 %s 重试",
-                                       row["id"], rule["timezone"], display_time(due, rule["timezone"]))
-                db.execute("UPDATE scheduled_tasks SET next_run=?,status=?,updated=? WHERE id=?", (due, status, now, row["id"]))
+                db.execute("UPDATE scheduled_tasks SET next_run=?,status=?,updated=? WHERE id=?", (due, "active" if due else "completed", now, row["id"]))
 
     def claim(self, owner):
         with self.db(True) as db:
