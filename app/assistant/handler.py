@@ -2800,11 +2800,63 @@ class AssistantHandler:
             if wx_manager:
                 wx_manager.send_message(chat_name, "生图没有返回图片")
             return False
-        sent = bool(wx_manager.send_files(chat_name, [str(path) for path in paths]))
-        logger.info("直连生图已发送: chat=%s ok=%s count=%s", chat_name, sent, len(paths))
-        if not sent:
+        path_strings = [str(path) for path in paths]
+        send_result = getattr(wx_manager, "send_files_result", None)
+        if not callable(send_result):
+            try:
+                sent = bool(wx_manager.send_files(chat_name, path_strings))
+            except Exception as exc:
+                logger.exception("直连生图发送失败: chat=%s", chat_name)
+                try:
+                    wx_manager.send_message(chat_name, f"图片生成了，但发到微信失败：{str(exc)[:120]}")
+                except Exception:
+                    logger.exception("发送生图失败提示失败: chat=%s", chat_name)
+                return False
+            logger.info("直连生图已发送: chat=%s ok=%s count=%s", chat_name, sent, len(paths))
+            if not sent:
+                wx_manager.send_message(chat_name, "图片生成了，但发到微信失败")
+            return sent
+        from app.services.wechat_file_receipt import FileSendResult
+        try:
+            result = send_result(chat_name, path_strings)
+            if not isinstance(result, FileSendResult):
+                result = FileSendResult.from_receipt(result, path_strings)
+        except Exception as exc:
+            logger.exception("直连生图发送失败: chat=%s", chat_name)
+            try:
+                wx_manager.send_message(chat_name, f"图片生成了，但发到微信失败：{str(exc)[:120]}")
+            except Exception:
+                logger.exception("发送生图失败提示失败: chat=%s", chat_name)
+            return False
+        state = result.state
+        if state in {"confirmed", "submitted"}:
+            logger.info(
+                "直连生图已发送: chat=%s state=%s request_id=%s count=%s",
+                chat_name, state, result.request_id, len(paths),
+            )
+            return True
+        if state in {"uncertain", "partial"}:
+            logger.warning(
+                "直连生图发送回执未确认: chat=%s state=%s request_id=%s code=%s",
+                chat_name, state, result.request_id, result.error_code,
+            )
+            try:
+                wx_manager.send_message(
+                    chat_name,
+                    "图片已提交到微信，但还没拿到确认回执，请先看聊天窗口，不要重复生成",
+                )
+            except Exception:
+                logger.exception("发送生图未确认提示失败: chat=%s", chat_name)
+            return True
+        logger.warning(
+            "直连生图发送失败: chat=%s state=%s request_id=%s code=%s message=%s",
+            chat_name, state, result.request_id, result.error_code, result.message,
+        )
+        try:
             wx_manager.send_message(chat_name, "图片生成了，但发到微信失败")
-        return sent
+        except Exception:
+            logger.exception("发送生图失败提示失败: chat=%s", chat_name)
+        return False
 
     def _send_response_attachments(self, wx_manager, chat_name: str, attachments: List[Dict[str, Any]], *, artifact_root=None) -> bool:
         """发送模型 provider 返回的文件附件。"""

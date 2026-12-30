@@ -690,6 +690,12 @@ async def lifespan(app: FastAPI):
             assistant_runtime.stop()
             logger.info("Core assistant stopped")
 
+        try:
+            from app.assistant import direct_video
+            direct_video.shutdown()
+        except Exception as e:
+            logger.warning("Direct video shutdown failed: %s", e)
+
         if plugin_manager:
             plugin_manager.stop_monitoring()
             unload_results = plugin_manager.unload_all_plugins()

@@ -1,6 +1,7 @@
 """Bypass the chat model for an explicit @ video request."""
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import re
@@ -13,8 +14,10 @@ from pathlib import Path
 
 from app.assistant.media_intent import ACTION_VIDEO_RE as _ACTION_VIDEO_RE
 from app.assistant.media_intent import classify_text
+from app.services.message_processing import processing
 from app.services.video_generation_config import read_settings
 from app.services.video_generation_service import VideoRequest, generate_video
+from app.services.wechat_file_receipt import FileSendResult
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +42,9 @@ _ASPECT_TOKENS = (
 _DURATION_RE = re.compile(r"(\d{1,2})\s*(?:秒钟?|s(?:ec(?:ond)?s?)?(?![A-Za-z]))", re.IGNORECASE)
 _RESOLUTION_RE = re.compile(r"(\d{3,4})\s*p(?![A-Za-z0-9])", re.IGNORECASE)
 _EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="direct-video")
+MAX_VIDEO_JOBS = 2
+_SLOTS = threading.BoundedSemaphore(MAX_VIDEO_JOBS)
+_SHUTDOWN = threading.Event()
 _cleanup_lock = threading.Lock()
 _cleanup_started = False
 
@@ -49,6 +55,17 @@ class VideoPlan:
     seconds: int
     size: str
     target_short_side: int
+
+
+@dataclass(frozen=True)
+class VideoJob:
+    wx_manager: object
+    chat_name: str
+    plan: VideoPlan
+    image_bytes: bytes | None
+    config: dict
+    generation: int | None
+    deadline: float
 
 
 def should_bypass(text: str, keywords) -> bool:
@@ -205,36 +222,127 @@ def _ensure_cleanup_thread() -> None:
         ).start()
 
 
-def _run_job(wx_manager, chat_name: str, plan: VideoPlan, image_bytes: bytes | None) -> None:
+def _send_message_safe(wx_manager, chat_name: str, text: str) -> None:
+    try:
+        wx_manager.send_message(chat_name, text)
+    except Exception:
+        logger.exception("发送直连视频提示失败: chat=%s", chat_name)
+
+
+def _cancel_reason(job: VideoJob) -> str | None:
+    if _SHUTDOWN.is_set():
+        return "服务正在关闭，排队任务已取消"
+    if time.monotonic() > job.deadline:
+        return "排队超时，视频任务已取消"
     try:
         config = read_settings()
+    except Exception:
+        return "视频配置不可用，任务已取消"
+    if not config.get("enabled"):
+        return "视频功能已关闭，排队任务已取消"
+    if config.get("version") != job.config.get("version"):
+        return "视频配置已变更，排队任务已取消"
+    if job.generation is not None and not processing.allowed(job.generation):
+        return "消息处理已暂停，排队任务已取消"
+    return None
+
+
+def _deliver_video(job: VideoJob, path: Path) -> None:
+    wx_manager = job.wx_manager
+    chat_name = job.chat_name
+    paths = [str(path)]
+    send_result = getattr(wx_manager, "send_files_result", None)
+    if callable(send_result):
+        result = send_result(chat_name, paths)
+    else:
+        sent = bool(wx_manager.send_files(chat_name, paths))
+        result = FileSendResult(
+            "confirmed" if sent else "failed",
+            error_code=None if sent else "send_failed",
+            message="" if sent else "send_files returned false",
+        )
+    if not isinstance(result, FileSendResult):
+        result = FileSendResult.from_receipt(result, paths)
+    state = result.state
+    if state in {"confirmed", "submitted"}:
+        logger.info(
+            "直连视频已发送: chat=%s state=%s request_id=%s path=%s",
+            chat_name, state, result.request_id, path,
+        )
+        return
+    if state in {"uncertain", "partial"}:
+        logger.warning(
+            "直连视频发送回执未确认: chat=%s state=%s request_id=%s code=%s path=%s",
+            chat_name, state, result.request_id, result.error_code, path,
+        )
+        _send_message_safe(
+            wx_manager,
+            chat_name,
+            "视频已提交到微信，但还没拿到确认回执，请先看聊天窗口，不要重复生成",
+        )
+        return
+    logger.warning(
+        "直连视频发送失败: chat=%s state=%s request_id=%s code=%s path=%s",
+        chat_name, state, result.request_id, result.error_code, path,
+    )
+    _send_message_safe(
+        wx_manager,
+        chat_name,
+        f"视频已生成，但发送到微信失败（{result.error_code}）：{str(result.message or '')[:120]}",
+    )
+
+
+def _run_job(job: VideoJob, *, has_slot: bool = False) -> None:
+    held_slot = bool(has_slot)
+    try:
+        if not held_slot:
+            while not _SLOTS.acquire(timeout=1.0):
+                reason = _cancel_reason(job)
+                if reason:
+                    _send_message_safe(job.wx_manager, job.chat_name, reason)
+                    return
+            held_slot = True
+        reason = _cancel_reason(job)
+        if reason:
+            _send_message_safe(job.wx_manager, job.chat_name, reason)
+            return
+        config = job.config
+        plan = job.plan
         request = VideoRequest(
             prompt=plan.prompt,
             seconds=plan.seconds,
             size=plan.size,
-            image=image_bytes,
+            image=job.image_bytes,
             timeout=float(config.get("timeout") or 1200),
             actor="direct-video",
         )
         output_dir = OUTPUT_ROOT / uuid.uuid4().hex
-        path = generate_video(config, request, output_dir)
         try:
-            os.utime(path, None)
-        except OSError:
-            logger.debug("更新视频时间戳失败: path=%s", path)
-        sent = wx_manager.send_files(chat_name, [str(path)])
-        logger.info("直连视频已发送: chat=%s ok=%s path=%s", chat_name, sent, path)
-        if not sent:
+            path = generate_video(config, request, output_dir)
+        except Exception as exc:
+            logger.exception("直连视频生成失败: chat=%s", job.chat_name)
+            _send_message_safe(job.wx_manager, job.chat_name, f"视频生成失败：{str(exc)[:180]}")
+            return
+        try:
             try:
-                wx_manager.send_message(chat_name, "视频已生成，但发送到微信失败")
-            except Exception:
-                logger.exception("发送视频失败提示失败: chat=%s", chat_name)
-    except Exception as exc:
-        logger.exception("直连视频生成失败: chat=%s", chat_name)
-        try:
-            wx_manager.send_message(chat_name, f"视频生成失败：{str(exc)[:180]}")
-        except Exception:
-            logger.exception("发送视频失败提示失败: chat=%s", chat_name)
+                os.utime(path, None)
+            except OSError:
+                logger.debug("更新视频时间戳失败: path=%s", path)
+            _deliver_video(job, path)
+        except Exception as exc:
+            logger.exception("直连视频发送失败: chat=%s", job.chat_name)
+            _send_message_safe(
+                job.wx_manager,
+                job.chat_name,
+                f"视频已生成，但发送到微信失败：{str(exc)[:120]}",
+            )
+    finally:
+        if held_slot:
+            _SLOTS.release()
+
+
+def shutdown() -> None:
+    _SHUTDOWN.set()
 
 
 def start(
@@ -244,6 +352,11 @@ def start(
     *,
     image_bytes: bytes | None = None,
 ) -> bool | None:
+    if _SHUTDOWN.is_set():
+        wx_manager = event.context.get("wx")
+        if wx_manager is not None:
+            _send_message_safe(_unwrap_transport(wx_manager), chat_name, "视频服务正在关闭，请稍后再试")
+        return True
     try:
         config = read_settings()
     except Exception:
@@ -264,11 +377,34 @@ def start(
         )
         return True
     plan = plan_request(text, config)
-    width, height = plan.size.split("x", 1)
-    wx_manager.send_message(
-        chat_name,
-        f"🎬 正在生成视频（{plan.seconds} 秒，{width}x{height}），完成后自动发出来",
+    frozen_config = copy.deepcopy(config)
+    try:
+        generation = processing.state()[1]
+    except Exception:
+        generation = None
+    deadline = time.monotonic() + float(frozen_config.get("timeout") or 1200) + 300.0
+    job = VideoJob(
+        wx_manager=wx_manager,
+        chat_name=chat_name,
+        plan=plan,
+        image_bytes=image_bytes,
+        config=frozen_config,
+        generation=generation,
+        deadline=deadline,
     )
     _ensure_cleanup_thread()
-    _EXECUTOR.submit(_run_job, wx_manager, chat_name, plan, image_bytes)
+    has_slot = _SLOTS.acquire(blocking=False)
+    if has_slot:
+        width, height = plan.size.split("x", 1)
+        wx_manager.send_message(
+            chat_name,
+            f"🎬 正在生成视频（{plan.seconds} 秒，{width}x{height}），完成后自动发出来",
+        )
+        _EXECUTOR.submit(_run_job, job, has_slot=True)
+    else:
+        wx_manager.send_message(
+            chat_name,
+            "🎬 视频任务已排队（前面还有任务在生成），完成后自动发出来",
+        )
+        _EXECUTOR.submit(_run_job, job, has_slot=False)
     return True
