@@ -66,11 +66,22 @@ class ImageEditorPlugin:
         # ("生图 @bot ..."). Strip them first so both forms trigger the plugin.
         content = strip_bot_mentions(str(data.get("message") or "").strip(), bot_names, preserve_if_empty=False)
         quoted_image = self._quoted_image(event)
+        try:
+            from app.services.video_generation_config import read_settings
+            video_keywords = read_settings().get("keywords") or ()
+        except Exception:
+            video_keywords = ()
+        from app.assistant.media_intent import classify_text
+        if classify_text(content, has_image=bool(quoted_image), video_keywords=video_keywords) == "video":
+            return False
         imitate = "仿照" in content
         if not content.startswith(keyword) and not imitate:
             return False
         # A quote that is not an image belongs to the normal chat path.
         if imitate and self._is_quote(event) and not quoted_image and not content.startswith(keyword):
+            return False
+        # Imitate requests without the trigger keyword need a real reference image.
+        if imitate and not content.startswith(keyword) and not quoted_image and not self._has_previous_image(chat):
             return False
         if content.startswith(keyword):
             prompt = strip_bot_mentions(content[len(keyword):], bot_names, preserve_if_empty=False).lstrip("：:，,、 ").strip()
@@ -122,6 +133,24 @@ class ImageEditorPlugin:
                 or "[图片]" in str(data.get("quote_content") or "")
             )
         )
+
+    def _has_previous_image(self, chat):
+        """Lightweight check that the recent chat history contains an image."""
+        import sqlite3
+
+        try:
+            db = Path(__file__).resolve().parents[3] / "data" / "chat_archive" / "index.sqlite3"
+            con = sqlite3.connect("file:" + db.as_posix() + "?mode=ro", uri=True)
+            try:
+                rows = con.execute(
+                    "select kind from messages where chat=? and ifnull(deleted, 0)=0 order by seq desc limit 2",
+                    (chat,),
+                ).fetchall()
+            finally:
+                con.close()
+        except Exception:
+            return False
+        return any(row[0] == "image" for row in rows)
 
     def _read_previous_image(self, chat, current_text):
         """Use the image attached to the message immediately before this one."""

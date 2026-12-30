@@ -605,13 +605,7 @@ class AssistantHandler:
                 )
                 return False
 
-            direct = self._maybe_direct_video(
-                event, content, chat_name, is_mention=is_mention, image_bytes=None,
-            )
-            if direct is not None:
-                return direct
-
-            direct = self._maybe_direct_image(
+            direct = self._maybe_direct_media(
                 event, content, chat_name, is_mention=is_mention, image_bytes=None,
             )
             if direct is not None:
@@ -1978,16 +1972,7 @@ class AssistantHandler:
 
                 if not is_video_quote and is_mention:
                     from app.assistant.direct_image import image_bytes_from_payload
-                    direct = self._maybe_direct_video(
-                        event,
-                        content,
-                        chat_name,
-                        is_mention=True,
-                        image_bytes=image_bytes_from_payload(image_base64),
-                    )
-                    if direct is not None:
-                        return direct
-                    direct = self._maybe_direct_image(
+                    direct = self._maybe_direct_media(
                         event,
                         content,
                         chat_name,
@@ -2745,12 +2730,46 @@ class AssistantHandler:
                     self._save_response_part_to_log(chat_name, log_parts[index])
         return True
 
+    @staticmethod
+    def _direct_video_keywords():
+        try:
+            from app.services.video_generation_config import read_settings
+            return read_settings().get("keywords") or ()
+        except Exception:
+            return ()
+
+    def _maybe_direct_media(self, event, content, chat_name, *, is_mention, image_bytes=None):
+        if not is_mention:
+            return None
+        from app.assistant.media_intent import classify_text
+        text = strip_bot_mentions(str(content or ""), self._bot_names_for_chat(chat_name)).strip()
+        if not text:
+            return None
+        intent = classify_text(
+            text,
+            has_image=bool(image_bytes),
+            video_keywords=self._direct_video_keywords(),
+        )
+        if intent == "video":
+            from app.assistant.direct_video import start
+            return start(event, text, chat_name, image_bytes=image_bytes)
+        if intent == "image":
+            return self._run_direct_image(event, text, chat_name, image_bytes=image_bytes)
+        return None
+
     def _maybe_direct_video(self, event, content, chat_name, *, is_mention, image_bytes=None):
         if not is_mention:
             return None
+        from app.assistant.media_intent import classify_text
         from app.assistant.direct_video import start
         text = strip_bot_mentions(str(content or ""), self._bot_names_for_chat(chat_name)).strip()
         if not text:
+            return None
+        if classify_text(
+            text,
+            has_image=bool(image_bytes),
+            video_keywords=self._direct_video_keywords(),
+        ) != "video":
             return None
         return start(event, text, chat_name, image_bytes=image_bytes)
 
@@ -2758,11 +2777,16 @@ class AssistantHandler:
         """Send an explicit image request to the image channel and skip Hermes."""
         if not is_mention:
             return None
-        from app.assistant.direct_image import generate, should_bypass
+        from app.assistant.direct_image import should_bypass
 
         text = strip_bot_mentions(str(content or ""), self._bot_names_for_chat(chat_name)).strip()
         if not should_bypass(text, has_image=bool(image_bytes)):
             return None
+        return self._run_direct_image(event, text, chat_name, image_bytes=image_bytes)
+
+    def _run_direct_image(self, event, text, chat_name, *, image_bytes=None):
+        from app.assistant.direct_image import generate
+
         wx_manager = event.context.get("wx")
         logger.info("直连生图: chat=%s image=%s prompt=%s", chat_name, bool(image_bytes), text[:80])
         try:

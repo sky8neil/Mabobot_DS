@@ -5,15 +5,13 @@ import base64
 import uuid
 from pathlib import Path
 
-GENERATE_MARKS = ("生成一张", "画一张", "生图", "封面", "海报")
-EDIT_MARKS = ("改成", "仿照", "照着这张")
+from app.assistant.media_intent import EDIT_MARKS, GENERATE_MARKS, classify_text
+
 OUTPUT_ROOT = Path(r"C:\Users\Administrator\Mabobot\data\direct_image")
 
 
 def should_bypass(text: str, *, has_image: bool) -> bool:
-    if any(mark in text for mark in GENERATE_MARKS):
-        return True
-    return bool(has_image) and any(mark in text for mark in EDIT_MARKS)
+    return classify_text(text, has_image=has_image) == "image"
 
 
 def image_bytes_from_payload(payload: str | None) -> bytes | None:

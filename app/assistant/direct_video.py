@@ -11,6 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.assistant.media_intent import ACTION_VIDEO_RE as _ACTION_VIDEO_RE
+from app.assistant.media_intent import classify_text
 from app.services.video_generation_config import read_settings
 from app.services.video_generation_service import VideoRequest, generate_video
 
@@ -36,10 +38,6 @@ _ASPECT_TOKENS = (
 )
 _DURATION_RE = re.compile(r"(\d{1,2})\s*(?:秒钟?|s(?:ec(?:ond)?s?)?(?![A-Za-z]))", re.IGNORECASE)
 _RESOLUTION_RE = re.compile(r"(\d{3,4})\s*p(?![A-Za-z0-9])", re.IGNORECASE)
-_ACTION_VIDEO_RE = re.compile(
-    r"(?:生成|做|来|拍|制作|搞|弄)(?!的)(?:一个|一段|个|段|条|支|部)?[^。！？\n]{0,40}?(?:视频|短片|动画)"
-)
-
 _EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="direct-video")
 _cleanup_lock = threading.Lock()
 _cleanup_started = False
@@ -54,9 +52,7 @@ class VideoPlan:
 
 
 def should_bypass(text: str, keywords) -> bool:
-    if any(keyword and keyword in text for keyword in (keywords or ())):
-        return True
-    return bool(_ACTION_VIDEO_RE.search(text or ""))
+    return classify_text(text, video_keywords=keywords or ()) == "video"
 
 
 def _unwrap_transport(wx):
