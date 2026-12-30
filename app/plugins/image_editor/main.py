@@ -71,24 +71,40 @@ class ImageEditorPlugin:
             video_keywords = read_settings().get("keywords") or ()
         except Exception:
             video_keywords = ()
-        from app.assistant.media_intent import classify_text
+        from app.assistant.media_intent import classify_text, is_blocked_text
+        if is_blocked_text(content):
+            return False
         if classify_text(content, has_image=bool(quoted_image), video_keywords=video_keywords) == "video":
             return False
+        has_keyword = content.startswith(keyword)
         imitate = "仿照" in content
-        if not content.startswith(keyword) and not imitate:
+        # "上一条" alone refers to a text message; require an explicit image reference.
+        imitate_previous_image = imitate and any(
+            mark in content
+            for mark in (
+                "上一张", "前一张", "上面那张", "前面的图", "上面的图", "这张图",
+                "上一条图", "上一条照片", "上一条的图",
+            )
+        )
+        if not has_keyword and not imitate:
             return False
         # A quote that is not an image belongs to the normal chat path.
-        if imitate and self._is_quote(event) and not quoted_image and not content.startswith(keyword):
+        if imitate and self._is_quote(event) and not quoted_image and not has_keyword:
             return False
-        # Imitate requests without the trigger keyword need a real reference image.
-        if imitate and not content.startswith(keyword) and not quoted_image and not self._has_previous_image(chat):
+        # Plain text imitation without a generation prefix needs explicit image intent.
+        if not has_keyword and not quoted_image and not imitate_previous_image:
             return False
-        if content.startswith(keyword):
+        if has_keyword:
             prompt = strip_bot_mentions(content[len(keyword):], bot_names, preserve_if_empty=False).lstrip("：:，,、 ").strip()
             if not prompt or len(prompt) > 32000:
                 wx.send_message(chat, f"请在「{keyword}」后填写 1–32000 字的生图描述。")
                 return True
-            reference_source = "quote" if quoted_image else ""
+            if quoted_image:
+                reference_source = "quote"
+            elif imitate_previous_image:
+                reference_source = "previous"
+            else:
+                reference_source = ""
         else:
             prompt = content
             if len(prompt) > 32000:
@@ -97,7 +113,13 @@ class ImageEditorPlugin:
             reference_source = "quote" if quoted_image else "previous"
         reference_id = None
         if reference_source == "previous":
-            reference_id, _error = self._resolve_previous_image(chat, event)
+            reference_id, error = self._resolve_previous_image(chat, event)
+            if not reference_id or error:
+                wx.send_message(
+                    chat,
+                    f"{error or '无法定位上一张图片'}，请引用需要参考的图片后再发送生图指令。",
+                )
+                return True
         self.context.workers.start(
             f"generate-images-{uuid.uuid4().hex[:12]}",
             self._process_command,
@@ -140,58 +162,51 @@ class ImageEditorPlugin:
     def _archive_db_path(self) -> Path:
         return Path(__file__).resolve().parents[3] / "data" / "chat_archive" / "index.sqlite3"
 
-    def _has_previous_image(self, chat):
-        """Lightweight check that the recent chat history contains an image."""
-        import sqlite3
-
-        try:
-            db = self._archive_db_path()
-            con = sqlite3.connect("file:" + db.as_posix() + "?mode=ro", uri=True)
-            try:
-                rows = con.execute(
-                    "select kind from messages where chat=? and ifnull(deleted, 0)=0 order by seq desc limit 2",
-                    (chat,),
-                ).fetchall()
-            finally:
-                con.close()
-        except Exception:
-            return False
-        return any(row[0] == "image" for row in rows)
-
     def _resolve_previous_image(self, chat, event) -> tuple[str | None, str]:
         """Freeze the target previous image message ID at enqueue time."""
         import sqlite3
 
         data = event.data
-        source_id = str(data.get("archive_message_id") or data.get("message_id") or event.id)
-        source = str(data.get("archive_source") or ("wx_action" if data.get("message_id") else "event_bus"))
+        source_id = str(
+            data.get("archive_message_id") or data.get("message_id")
+            or data.get("source_message_id") or event.id
+        )
+        source = str(
+            data.get("archive_source") or data.get("source_id_namespace")
+            or ("wx_action" if data.get("message_id") else "event_bus")
+        )
         try:
             db = self._archive_db_path()
             con = sqlite3.connect("file:" + db.as_posix() + "?mode=ro", uri=True)
             try:
-                alias = con.execute(
+                alias_query = (
                     "select a.message_id, m.seq from aliases a join messages m on m.id = a.message_id "
-                    "where a.chat=? and a.source=? and a.source_id=?",
+                    "where a.chat=? and a.source=? and ifnull(m.deleted, 0)=0 and "
+                )
+                alias = con.execute(
+                    alias_query + "a.source_id=?",
                     (chat, source, source_id),
                 ).fetchone()
-                if alias is not None:
-                    row = con.execute(
-                        "select id, kind from messages where chat=? and ifnull(deleted, 0)=0 and seq < ? "
-                        "order by seq desc limit 1",
-                        (chat, alias[1]),
+                if alias is None:
+                    # ArchiveStore qualifies live wx_action aliases as a JSON array
+                    # ["<source_message_id>", "<occurrence time>"].
+                    prefix = "[" + json.dumps(source_id, ensure_ascii=False) + ","
+                    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    alias = con.execute(
+                        alias_query + "a.source_id like ? escape '\\' order by m.seq desc limit 1",
+                        (chat, source, escaped + "%"),
                     ).fetchone()
-                    if row is None:
-                        return None, "没有上一条消息"
-                    if row[1] != "image":
-                        return None, "上一条不是图片"
-                    return str(row[0]), ""
+                if alias is None:
+                    return None, "无法定位当前指令"
                 row = con.execute(
-                    "select id from messages where chat=? and ifnull(deleted, 0)=0 and kind='image' "
+                    "select id, kind from messages where chat=? and ifnull(deleted, 0)=0 and seq < ? "
                     "order by seq desc limit 1",
-                    (chat,),
+                    (chat, alias[1]),
                 ).fetchone()
                 if row is None:
                     return None, "没有上一条消息"
+                if row[1] != "image":
+                    return None, "上一条不是图片"
                 return str(row[0]), ""
             finally:
                 con.close()
@@ -274,7 +289,9 @@ class ImageEditorPlugin:
                     if not stop_event.is_set():
                         wx.send_message(
                             chat,
-                            "没找到前面的图" if reference_source == "previous" else "无法读取参考图，请重新引用图片后发送生图指令。",
+                            "没找到前面的图，请引用需要参考的图片后重新发送生图指令。"
+                            if reference_source == "previous"
+                            else "无法读取参考图，请重新引用图片后发送生图指令。",
                         )
                     return {"status": "failed", "message": "无法读取参考图"}
             if not stop_event.is_set():
