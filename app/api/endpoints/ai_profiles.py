@@ -349,7 +349,7 @@ def doctor_antigravity(model: Annotated[str, Query(pattern=r"^[A-Za-z0-9_.:/-]{0
 @router.post("/antigravity/doctor")
 def verify_antigravity_login(request: Request,
                             model: Annotated[str, Query(pattern=r"^[A-Za-z0-9_.:/-]{0,160}$")] = ""):
-    from app.api.endpoints.terminal import require_terminal_access
+    from app.services.terminal_access import require_terminal_access
     from app.services.antigravity_profiles import doctor
 
     require_terminal_access(request, mutation=True)
@@ -361,7 +361,7 @@ def verify_antigravity_login(request: Request,
 
 @router.post("/antigravity/browser/install")
 def install_antigravity_browser(request: Request):
-    from app.api.endpoints.terminal import require_terminal_access
+    from app.services.terminal_access import require_terminal_access
     from app.services.antigravity_browser_installation import install
 
     require_terminal_access(request, mutation=True)

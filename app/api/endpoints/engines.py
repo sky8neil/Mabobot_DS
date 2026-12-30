@@ -375,7 +375,7 @@ def cancel_run(run_id: str, request: Request):
     except KeyError as exc:
         raise HTTPException(404, "任务不存在") from exc
     if route.candidates[0].engine == "antigravity":
-        from app.api.endpoints.terminal import require_terminal_access
+        from app.services.terminal_access import require_terminal_access
         require_terminal_access(request, mutation=True, local_only=True)
     service.cancel(run_id)
     return {"cancel_requested": True, "status": service.store.get(run_id)["status"]}
@@ -393,7 +393,7 @@ def _interaction_response(action, *args, **kwargs):
 
 @router.post("/antigravity/workspace-assets/import")
 def import_antigravity_workspace(payload: WorkspaceAssetImport, request: Request):
-    from app.api.endpoints.terminal import require_terminal_access
+    from app.services.terminal_access import require_terminal_access
     from app.services.antigravity_asset_backup import restore_asset
     from app.services.backup_service import get_backup_service
     require_terminal_access(request, mutation=True, local_only=True)
@@ -405,7 +405,7 @@ def import_antigravity_workspace(payload: WorkspaceAssetImport, request: Request
 
 @router.get("/runs/{run_id}/interactions")
 def pending_interactions(run_id: str, request: Request, response: Response):
-    from app.api.endpoints.terminal import require_terminal_access
+    from app.services.terminal_access import require_terminal_access
     require_terminal_access(request, local_only=True)
     service = get_execution_service()
     response.headers["Cache-Control"] = "no-store"
@@ -419,7 +419,7 @@ def pending_interactions(run_id: str, request: Request, response: Response):
 
 @router.post("/runs/{run_id}/native-scope/reclaim")
 def reclaim_native_scope(run_id: str, request: Request):
-    from app.api.endpoints.terminal import require_terminal_access
+    from app.services.terminal_access import require_terminal_access
     from app.services.antigravity_runtime import reclaim_run_scope
     require_terminal_access(request, mutation=True, local_only=True)
     return _interaction_response(reclaim_run_scope, get_execution_service(), run_id)
@@ -435,7 +435,7 @@ def resolve_native_session(run_id: str, payload: NativeSessionResolution, reques
 
 
 def _authorized_native_run(request, run_id, *, mutation=True):
-    from app.api.endpoints.terminal import require_terminal_access
+    from app.services.terminal_access import require_terminal_access
     require_terminal_access(request, mutation=mutation, local_only=True)
     service = get_execution_service()
     context, route = _interaction_response(service.store.contracts, run_id)
@@ -481,7 +481,7 @@ def reset_native_session(run_id: str, payload: NativeSessionReset, request: Requ
 
 @router.post("/runs/{run_id}/interactions/{interaction_id}")
 def reply_to_interaction(run_id: str, interaction_id: str, payload: InteractionAnswer, request: Request):
-    from app.api.endpoints.terminal import require_terminal_access
+    from app.services.terminal_access import require_terminal_access
     require_terminal_access(request, mutation=True, local_only=True)
     return _interaction_response(get_execution_service().interactions.respond, run_id, interaction_id,
                                  payload.answer, channel="local_console")
