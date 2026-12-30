@@ -44,6 +44,17 @@ def make_task_dir(root, name):
     return directory
 
 
+def make_fragment_dir(root, name, filename="video.mp4.part"):
+    directory = root / name
+    directory.mkdir()
+    (directory / filename).write_bytes(b"partial")
+    return directory
+
+
+def set_mtime(path, timestamp):
+    os.utime(path, (timestamp, timestamp))
+
+
 def write_state(directory, state):
     (directory / ".delivery.json").write_text(
         json.dumps(state, ensure_ascii=False),
@@ -87,15 +98,61 @@ def test_sent_retention_boundary_12_hours(video_root):
 
 def test_fragment_directory_uses_one_hour_mtime(video_root):
     now = time.time()
-    old_fragment = make_task_dir(video_root, "old_fragment")
-    os.utime(old_fragment, (now - 2 * 3600, now - 2 * 3600))
-    recent_fragment = make_task_dir(video_root, "recent_fragment")
-    os.utime(recent_fragment, (now - 30 * 60, now - 30 * 60))
+    old_part = make_fragment_dir(video_root, "old_part", "video.mp4.part")
+    set_mtime(old_part, now - 2 * 3600)
+    old_tmp = make_fragment_dir(video_root, "old_tmp", "video.mp4.tmp")
+    set_mtime(old_tmp, now - 2 * 3600)
+    recent_fragment = make_fragment_dir(video_root, "recent_fragment", "video.mp4.part")
+    set_mtime(recent_fragment, now - 30 * 60)
 
     direct_video._cleanup_once()
 
-    assert not old_fragment.exists()
+    assert not old_part.exists()
+    assert not old_tmp.exists()
     assert recent_fragment.exists()
+
+
+def test_stateless_complete_video_retained_2h_and_cleaned_13h(video_root):
+    now = time.time()
+    kept = make_task_dir(video_root, "kept")
+    set_mtime(kept, now - 2 * 3600)
+    set_mtime(kept / "video.mp4", now - 2 * 3600)
+    expired = make_task_dir(video_root, "expired")
+    set_mtime(expired, now - 13 * 3600)
+    set_mtime(expired / "video.mp4", now - 13 * 3600)
+
+    direct_video._cleanup_once()
+
+    assert kept.exists()
+    assert not expired.exists()
+
+
+def test_corrupt_state_complete_video_uses_12_hour_retention(video_root):
+    now = time.time()
+    kept = make_task_dir(video_root, "kept")
+    (kept / ".delivery.json").write_text("{broken", encoding="utf-8")
+    set_mtime(kept, now - 2 * 3600)
+    set_mtime(kept / "video.mp4", now - 2 * 3600)
+    expired = make_task_dir(video_root, "expired")
+    (expired / ".delivery.json").write_text("{broken", encoding="utf-8")
+    set_mtime(expired, now - 13 * 3600)
+    set_mtime(expired / "video.mp4", now - 13 * 3600)
+
+    direct_video._cleanup_once()
+
+    assert kept.exists()
+    assert not expired.exists()
+
+
+def test_old_directory_with_new_video_is_retained(video_root):
+    now = time.time()
+    directory = make_task_dir(video_root, "old_dir_new_video")
+    set_mtime(directory, now - 13 * 3600)
+    set_mtime(directory / "video.mp4", now - 1 * 3600)
+
+    direct_video._cleanup_once()
+
+    assert directory.exists()
 
 
 def test_pending_confirm_retained_until_48_hours(video_root):

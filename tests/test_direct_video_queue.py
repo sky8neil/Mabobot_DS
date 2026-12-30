@@ -1,3 +1,4 @@
+import json
 import threading
 import time
 
@@ -62,7 +63,7 @@ def make_settings(version=1, enabled=True):
     return {
         "enabled": enabled,
         "version": version,
-        "keywords": ["开拍"],
+        "keywords": ["开拍", "生成视频"],
         "timeout": 60,
         "default_seconds": 5,
         "default_size": "854x480",
@@ -225,6 +226,127 @@ def test_queued_task_cancelled_when_generation_changes(monkeypatch):
     )
     time.sleep(0.1)
     assert "生成视频 三只猫" not in calls
+
+
+def test_start_prefers_event_context_message_generation(monkeypatch):
+    settings = make_settings()
+
+    class ContextProcessing(FakeProcessing):
+        def allowed(self, generation=None):
+            return generation == 5
+
+    processing = ContextProcessing(generation=10)
+    monkeypatch.setattr(direct_video, "read_settings", lambda: dict(settings))
+    monkeypatch.setattr(direct_video, "processing", processing)
+
+    def fake_generate(config, request, output_dir):
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path = output_dir / "video.mp4"
+        path.write_bytes(b"x")
+        return path
+
+    monkeypatch.setattr(direct_video, "generate_video", fake_generate)
+    wx = FakeWX()
+    event = FakeEvent(wx)
+    event.context["_message_generation"] = 5
+
+    assert direct_video.start(event, "生成视频 一只猫", "chat1")
+    assert wait_until(lambda: len(wx.sent) == 1)
+
+
+def test_inflight_generation_change_cancels_without_message_and_next_task_works(monkeypatch):
+    settings = make_settings()
+    processing = FakeProcessing(generation=10)
+    monkeypatch.setattr(direct_video, "read_settings", lambda: dict(settings))
+    monkeypatch.setattr(direct_video, "processing", processing)
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+    lock = threading.Lock()
+
+    def fake_generate(config, request, output_dir):
+        with lock:
+            calls.append(request.prompt)
+        if request.prompt == "生成视频 一只猫":
+            started.set()
+            release.wait(5)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path = output_dir / "video.mp4"
+        path.write_bytes(b"x")
+        return path
+
+    monkeypatch.setattr(direct_video, "generate_video", fake_generate)
+    wx = FakeWX()
+    event = FakeEvent(wx)
+
+    assert direct_video.start(event, "生成视频 一只猫", "chat1")
+    assert started.wait(2)
+    processing.generation = 11
+    release.set()
+
+    state_path = lambda: next(
+        (d / ".delivery.json" for d in direct_video.OUTPUT_ROOT.iterdir()
+         if d.is_dir() and (d / ".delivery.json").exists()),
+        None,
+    )
+    assert wait_until(lambda: state_path() is not None)
+    state = json.loads(state_path().read_text(encoding="utf-8"))
+    assert state["status"] == "failed"
+    assert state["receipt_state"] == "not_sent"
+    time.sleep(0.1)
+    assert wx.sent == []
+    chat1_messages = [text for chat, text in wx.messages if chat == "chat1"]
+    assert len(chat1_messages) == 1
+    assert "正在生成" in chat1_messages[0]
+
+    assert direct_video.start(event, "生成视频 两只猫", "chat2")
+    assert wait_until(lambda: len(wx.sent) == 1)
+    assert wx.sent[0][0] == "chat2"
+    chat1_messages = [text for chat, text in wx.messages if chat == "chat1"]
+    assert len(chat1_messages) == 1
+
+
+def test_inflight_shutdown_cancels_without_message_and_releases_slot(monkeypatch):
+    settings = make_settings()
+    monkeypatch.setattr(direct_video, "read_settings", lambda: dict(settings))
+    monkeypatch.setattr(direct_video, "processing", FakeProcessing(generation=10))
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_generate(config, request, output_dir):
+        started.set()
+        release.wait(5)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path = output_dir / "video.mp4"
+        path.write_bytes(b"x")
+        return path
+
+    monkeypatch.setattr(direct_video, "generate_video", fake_generate)
+    wx = FakeWX()
+    event = FakeEvent(wx)
+
+    assert direct_video.start(event, "生成视频 一只猫", "chat1")
+    assert started.wait(2)
+    direct_video.shutdown()
+    release.set()
+
+    state_path = lambda: next(
+        (d / ".delivery.json" for d in direct_video.OUTPUT_ROOT.iterdir()
+         if d.is_dir() and (d / ".delivery.json").exists()),
+        None,
+    )
+    assert wait_until(lambda: state_path() is not None)
+    state = json.loads(state_path().read_text(encoding="utf-8"))
+    assert state["status"] == "failed"
+    assert state["receipt_state"] == "not_sent"
+    time.sleep(0.1)
+    assert wx.sent == []
+    assert len(wx.messages) == 1
+    assert "正在生成" in wx.messages[0][1]
+    assert wait_until(lambda: direct_video._SLOTS.acquire(blocking=False))
+    direct_video._SLOTS.release()
 
 
 def test_start_after_shutdown_does_not_submit(monkeypatch):

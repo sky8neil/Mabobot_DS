@@ -176,6 +176,8 @@ def generate(
 _DELIVERY_STATE_FILE = ".delivery.json"
 _DELIVERY_STATE_TMP = ".delivery.json.tmp"
 _FRAGMENT_TTL_SECONDS = 3600.0
+_COMPLETE_VIDEO_TTL_SECONDS = 12 * 3600.0
+_FRAGMENT_SUFFIXES = (".part", ".tmp", ".temp", ".partial")
 _PENDING_CONFIRM_TTL_SECONDS = 48 * 3600.0
 _FAILED_TTL_SECONDS = 24 * 3600.0
 _CLEANUP_MAX_INTERVAL_SECONDS = 600.0
@@ -213,6 +215,45 @@ def _remove_video_dir(directory: Path) -> bool:
         return False
 
 
+def _is_fragment_file(name: str) -> bool:
+    return name.lower().endswith(_FRAGMENT_SUFFIXES)
+
+
+def _legacy_video_deadline(directory: Path) -> float | None:
+    """Return cleanup deadline for a directory without valid delivery state."""
+    try:
+        latest = directory.stat().st_mtime
+        entries = list(directory.iterdir())
+    except OSError as exc:
+        logger.warning("读取视频目录时间失败: path=%s error=%s", directory, exc)
+        return None
+    has_complete_video = False
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+            if entry.name in {_DELIVERY_STATE_FILE, _DELIVERY_STATE_TMP}:
+                continue
+            if _is_fragment_file(entry.name):
+                continue
+            has_complete_video = True
+            latest = max(latest, entry.stat().st_mtime)
+        except OSError:
+            continue
+    ttl = _COMPLETE_VIDEO_TTL_SECONDS if has_complete_video else _FRAGMENT_TTL_SECONDS
+    return latest + ttl
+
+
+def _cleanup_legacy_directory(directory: Path, now: float) -> float | None:
+    deadline = _legacy_video_deadline(directory)
+    if deadline is None:
+        return None
+    if now > deadline:
+        _remove_video_dir(directory)
+        return None
+    return deadline
+
+
 def _cleanup_once() -> float | None:
     """Clean expired video task directories, returning the next deletion deadline."""
     now = time.time()
@@ -225,15 +266,8 @@ def _cleanup_once() -> float | None:
                 continue
             state = _read_delivery_state(directory)
             if state is None:
-                try:
-                    mtime = directory.stat().st_mtime
-                except OSError as exc:
-                    logger.warning("读取视频目录时间失败: path=%s error=%s", directory, exc)
-                    continue
-                deadline = mtime + _FRAGMENT_TTL_SECONDS
-                if now > deadline:
-                    _remove_video_dir(directory)
-                else:
+                deadline = _cleanup_legacy_directory(directory, now)
+                if deadline is not None:
                     next_deadline = deadline if next_deadline is None else min(next_deadline, deadline)
                 continue
             status = state.get("status")
@@ -246,6 +280,9 @@ def _cleanup_once() -> float | None:
                     delete_after = float(state.get("delete_after"))
                 except (TypeError, ValueError):
                     logger.warning("视频交付状态缺少有效 delete_after: path=%s", directory)
+                    deadline = _cleanup_legacy_directory(directory, now)
+                    if deadline is not None:
+                        next_deadline = deadline if next_deadline is None else min(next_deadline, deadline)
                     continue
                 if now >= delete_after:
                     _remove_video_dir(directory)
@@ -254,6 +291,9 @@ def _cleanup_once() -> float | None:
             elif status == "pending_confirm":
                 if sent_at is None:
                     logger.warning("视频交付状态缺少有效 sent_at: path=%s", directory)
+                    deadline = _cleanup_legacy_directory(directory, now)
+                    if deadline is not None:
+                        next_deadline = deadline if next_deadline is None else min(next_deadline, deadline)
                     continue
                 deadline = sent_at + _PENDING_CONFIRM_TTL_SECONDS
                 if now >= deadline:
@@ -264,6 +304,9 @@ def _cleanup_once() -> float | None:
             elif status in {"failed", "generate_failed"}:
                 if sent_at is None:
                     logger.warning("视频交付状态缺少有效 sent_at: path=%s", directory)
+                    deadline = _cleanup_legacy_directory(directory, now)
+                    if deadline is not None:
+                        next_deadline = deadline if next_deadline is None else min(next_deadline, deadline)
                     continue
                 deadline = sent_at + _FAILED_TTL_SECONDS
                 if now >= deadline:
@@ -272,6 +315,9 @@ def _cleanup_once() -> float | None:
                     next_deadline = deadline if next_deadline is None else min(next_deadline, deadline)
             else:
                 logger.warning("未知视频交付状态，跳过清理: path=%s status=%s", directory, status)
+                deadline = _cleanup_legacy_directory(directory, now)
+                if deadline is not None:
+                    next_deadline = deadline if next_deadline is None else min(next_deadline, deadline)
         except Exception as exc:
             logger.warning("清理视频目录失败: path=%s error=%s", directory, exc)
     return next_deadline
@@ -416,6 +462,16 @@ def _deliver_video(job: VideoJob, path: Path) -> None:
     )
 
 
+def _delivery_allowed(job: VideoJob) -> bool:
+    if _SHUTDOWN.is_set():
+        return False
+    try:
+        return bool(processing.allowed(job.generation))
+    except Exception:
+        logger.exception("检查直连视频任务代次失败: chat=%s", job.chat_name)
+        return False
+
+
 def _run_job(job: VideoJob, *, has_slot: bool = False) -> None:
     held_slot = bool(has_slot)
     try:
@@ -445,6 +501,7 @@ def _run_job(job: VideoJob, *, has_slot: bool = False) -> None:
             path = generate_video(config, request, output_dir)
         except Exception as exc:
             logger.exception("直连视频生成失败: chat=%s", job.chat_name)
+            still_allowed = _delivery_allowed(job)
             _write_delivery_state(
                 output_dir,
                 {
@@ -453,12 +510,28 @@ def _run_job(job: VideoJob, *, has_slot: bool = False) -> None:
                     "chat": job.chat_name,
                 },
             )
-            _send_message_safe(job.wx_manager, job.chat_name, f"视频生成失败：{str(exc)[:180]}")
+            if still_allowed:
+                _send_message_safe(job.wx_manager, job.chat_name, f"视频生成失败：{str(exc)[:180]}")
+            return
+        if not _delivery_allowed(job):
+            logger.info("直连视频任务已失效，跳过发送: chat=%s path=%s", job.chat_name, path)
+            _write_delivery_state(
+                path.parent,
+                {
+                    "status": "failed",
+                    "sent_at": time.time(),
+                    "file": path.name,
+                    "chat": job.chat_name,
+                    "request_id": None,
+                    "receipt_state": "not_sent",
+                },
+            )
             return
         try:
             _deliver_video(job, path)
         except Exception as exc:
             logger.exception("直连视频发送失败: chat=%s", job.chat_name)
+            still_allowed = _delivery_allowed(job)
             _write_delivery_state(
                 path.parent,
                 {
@@ -470,11 +543,12 @@ def _run_job(job: VideoJob, *, has_slot: bool = False) -> None:
                     "receipt_state": "exception",
                 },
             )
-            _send_message_safe(
-                job.wx_manager,
-                job.chat_name,
-                f"视频已生成，但发送到微信失败：{str(exc)[:120]}",
-            )
+            if still_allowed:
+                _send_message_safe(
+                    job.wx_manager,
+                    job.chat_name,
+                    f"视频已生成，但发送到微信失败：{str(exc)[:120]}",
+                )
     finally:
         if held_slot:
             _SLOTS.release()
@@ -517,10 +591,12 @@ def start(
         return True
     plan = plan_request(text, config)
     frozen_config = copy.deepcopy(config)
-    try:
-        generation = processing.state()[1]
-    except Exception:
-        generation = None
+    generation = event.context.get("_message_generation")
+    if generation is None:
+        try:
+            generation = processing.state()[1]
+        except Exception:
+            generation = None
     deadline = time.monotonic() + float(frozen_config.get("timeout") or 1200) + 300.0
     job = VideoJob(
         wx_manager=wx_manager,
