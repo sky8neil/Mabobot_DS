@@ -1253,10 +1253,36 @@ def _timeline_from_llm_failures(items: List[Dict[str, Any]]) -> None:
         from app.services.llm_manager import get_llm_manager
 
         page = get_llm_manager().usage_service.requests(period="today", limit=50)
-        failures = [
-            row for row in page.get("rows", [])
-            if not row.get("success") and row.get("scope") == "request"
-        ]
+        from datetime import datetime as recorded_time
+        rows = [row for row in page.get("rows", []) if row.get("scope") == "request"]
+
+        def recorded(row):
+            raw = str(row.get("recorded_at") or "")
+            try:
+                return recorded_time.fromisoformat(raw)
+            except ValueError:
+                return None
+
+        successes = [row for row in rows if row.get("success")]
+        failures = []
+        for row in rows:
+            if row.get("success"):
+                continue
+            failed_at = recorded(row)
+            model = row.get("model")
+            retried = False
+            if failed_at is not None and model:
+                for later in successes:
+                    if later.get("model") != model:
+                        continue
+                    done_at = recorded(later)
+                    if done_at is None or done_at <= failed_at:
+                        continue
+                    if (done_at - failed_at).total_seconds() <= 240:
+                        retried = True
+                        break
+            if not retried:
+                failures.append(row)
         for row in failures[:3]:
             pricing = row.get("pricing") if isinstance(row.get("pricing"), dict) else {}
             reason = str(pricing.get("reason") or "").strip()

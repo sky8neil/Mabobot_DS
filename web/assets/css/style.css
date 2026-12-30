@@ -9328,6 +9328,10 @@ body.automation-pointer-sorting * {
 .archive-sender small, .archive-query-cell small { display: block; color: var(--text-soft); font-size: 10px; }
 .archive-excerpt { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; color: var(--text-main); }
 .archive-note { color: var(--text-soft); font-size: 10px; }
+.archive-thumb-link { display: inline-block; margin-top: .35rem; border-radius: 6px; line-height: 0; }
+.archive-thumb-link:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.archive-thumb { display: block; max-width: 220px; max-height: 140px; border: 1px solid var(--border-color); border-radius: 6px; background: var(--bg-soft); cursor: zoom-in; }
+.archive-recalled { color: var(--warning); }
 .archive-text-button { color: var(--text-secondary); border: 0; }
 .archive-text-button:hover { color: var(--text-main); background: var(--bg-strong); }
 .archive-excerpt.is-expanded { display: block; -webkit-line-clamp: unset; }

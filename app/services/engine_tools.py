@@ -166,13 +166,19 @@ class HostToolSession:
         try:
             result = self._execute(namespace, tool, arguments)
             record(self.request.context, f"{namespace}.{tool}", result, True, started)
-        except Exception:
+        except Exception as exc:
             record(self.request.context, f"{namespace}.{tool}", None, False, started)
+            from app.services.codex_browser_tool import CodexBrowserToolError
+            from app.services.image_generation_config import ImageConfigError
             if operation:
                 if namespace == "images" and tool == "export":
                     service.store.finish_operation(operation["operation_id"], "failed", {"error": "Local image export failed"})
+                elif namespace == "images" and isinstance(exc, (CodexBrowserToolError, ImageConfigError)):
+                    service.store.finish_operation(operation["operation_id"], "failed", {"error": "Tool input rejected before dispatch"})
                 else:
                     service.store.finish_operation(operation["operation_id"], "unknown", {"error": "Tool outcome requires reconciliation"})
+            if isinstance(exc, ImageConfigError):
+                raise CodexBrowserToolError(str(exc)) from exc
             raise
         if operation:
             status = ("unknown" if isinstance(result, dict) and result.get("outcome_unknown") else

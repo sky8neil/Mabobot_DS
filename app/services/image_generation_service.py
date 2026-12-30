@@ -288,6 +288,28 @@ def _cancelled(request):
         raise ImageGenerationCancelled("生图任务已取消")
 
 
+def _provider_message(payload):
+    """Best-effort provider text (e.g. a refusal) from one response payload."""
+    items = []
+    if isinstance(payload, dict):
+        if isinstance(payload.get("item"), dict):
+            items.append(payload["item"])
+        response = payload.get("response")
+        if isinstance(response, dict):
+            items.extend(response.get("output") or [])
+        items.extend(payload.get("output") or [])
+    texts = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for part in item.get("content") or []:
+            if isinstance(part, dict):
+                text = part.get("text")
+                if isinstance(text, str) and text.strip():
+                    texts.append(text.strip())
+    return " ".join(dict.fromkeys(texts))[:300]
+
+
 def _outputs(payload):
     """Normalize complete outputs only; previews never become delivered files."""
     kind = payload.get("type", "")
@@ -743,6 +765,9 @@ def _call(channel, request, count, timeout, client_factory, *, usage_out=None):
                 found_usage = _extract_usage(payload)
                 if isinstance(usage_out, dict) and found_usage:
                     usage_out["usage"] = found_usage
+                provider_text = _provider_message(payload)
+                if provider_text and isinstance(usage_out, dict) and not usage_out.get("provider_text"):
+                    usage_out["provider_text"] = provider_text
                 for item in _outputs(payload):
                     yield _image_bytes(item, request, max(1, deadline - time.monotonic()))
 
@@ -822,6 +847,7 @@ def _generate_images(policy, request, output_dir, *, paths, attempts, on_image, 
                    "status": "running", "images": 0, "output_sizes": [], "outputs": []}
         attempts.append(attempt)
         usage_records = []
+        provider_texts = []
         provider_request_id = ""
         try:
             # These validated standard parameters reflect task overrides, not just
@@ -864,11 +890,14 @@ def _generate_images(policy, request, output_dir, *, paths, attempts, on_image, 
                         provider_request_id = call_usage["request_id"]
                     if call_usage.get("usage"):
                         usage_records.append(call_usage["usage"])
+                    if call_usage.get("provider_text"):
+                        provider_texts.append(call_usage["provider_text"])
                 if len(paths) >= target:
                     break
             attempt["status"] = "completed" if len(paths) >= target else "partial"
             if len(paths) < target:
-                attempt["error"] = "返回图片数量不足"
+                refusal = " ".join(dict.fromkeys(provider_texts)).strip()
+                attempt["error"] = ("上游未生成图片：" + refusal[:300]) if refusal else "返回图片数量不足"
         except ImageGenerationCancelled:
             attempt["status"] = "cancelled"
             raise

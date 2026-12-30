@@ -605,6 +605,18 @@ class AssistantHandler:
                 )
                 return False
 
+            direct = self._maybe_direct_video(
+                event, content, chat_name, is_mention=is_mention, image_bytes=None,
+            )
+            if direct is not None:
+                return direct
+
+            direct = self._maybe_direct_image(
+                event, content, chat_name, is_mention=is_mention, image_bytes=None,
+            )
+            if direct is not None:
+                return direct
+
             # 调用 LLM Manager
             response_attachments: List[Dict[str, Any]] = []
             input_files: List[Dict[str, Any]] = []
@@ -1964,6 +1976,27 @@ class AssistantHandler:
                         messages, preserve_latest_user_annotation=True,
                     )
 
+                if not is_video_quote and is_mention:
+                    from app.assistant.direct_image import image_bytes_from_payload
+                    direct = self._maybe_direct_video(
+                        event,
+                        content,
+                        chat_name,
+                        is_mention=True,
+                        image_bytes=image_bytes_from_payload(image_base64),
+                    )
+                    if direct is not None:
+                        return direct
+                    direct = self._maybe_direct_image(
+                        event,
+                        content,
+                        chat_name,
+                        is_mention=True,
+                        image_bytes=image_bytes_from_payload(image_base64),
+                    )
+                    if direct is not None:
+                        return direct
+
                 response_attachments: List[Dict[str, Any]] = []
                 response = self._request_codex_reply(
                     chat_name,
@@ -2711,6 +2744,43 @@ class AssistantHandler:
                 if index < len(log_parts):
                     self._save_response_part_to_log(chat_name, log_parts[index])
         return True
+
+    def _maybe_direct_video(self, event, content, chat_name, *, is_mention, image_bytes=None):
+        if not is_mention:
+            return None
+        from app.assistant.direct_video import start
+        text = strip_bot_mentions(str(content or ""), self._bot_names_for_chat(chat_name)).strip()
+        if not text:
+            return None
+        return start(event, text, chat_name, image_bytes=image_bytes)
+
+    def _maybe_direct_image(self, event, content, chat_name, *, is_mention, image_bytes=None):
+        """Send an explicit image request to the image channel and skip Hermes."""
+        if not is_mention:
+            return None
+        from app.assistant.direct_image import generate, should_bypass
+
+        text = strip_bot_mentions(str(content or ""), self._bot_names_for_chat(chat_name)).strip()
+        if not should_bypass(text, has_image=bool(image_bytes)):
+            return None
+        wx_manager = event.context.get("wx")
+        logger.info("直连生图: chat=%s image=%s prompt=%s", chat_name, bool(image_bytes), text[:80])
+        try:
+            paths = generate(text, image_bytes=image_bytes)
+        except Exception as exc:
+            logger.exception("直连生图失败: chat=%s", chat_name)
+            if wx_manager:
+                wx_manager.send_message(chat_name, f"生图失败：{str(exc)[:180]}")
+            return False
+        if not paths or wx_manager is None:
+            if wx_manager:
+                wx_manager.send_message(chat_name, "生图没有返回图片")
+            return False
+        sent = bool(wx_manager.send_files(chat_name, [str(path) for path in paths]))
+        logger.info("直连生图已发送: chat=%s ok=%s count=%s", chat_name, sent, len(paths))
+        if not sent:
+            wx_manager.send_message(chat_name, "图片生成了，但发到微信失败")
+        return sent
 
     def _send_response_attachments(self, wx_manager, chat_name: str, attachments: List[Dict[str, Any]], *, artifact_root=None) -> bool:
         """发送模型 provider 返回的文件附件。"""

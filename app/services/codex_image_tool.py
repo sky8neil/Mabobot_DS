@@ -35,9 +35,20 @@ def tools_for_mode(spec, mode):
         local.add("compose_gif")
     if gemini_gif:
         local.add("generate")
-    return {**spec, "tools": [tool for tool in spec["tools"]
+    tools = [tool for tool in spec["tools"]
             if (mode != "native" or tool["name"] in local)
-            and (mode.endswith("_switchable") or tool["name"] != "select_mode")]}
+            and (mode.endswith("_switchable") or tool["name"] != "select_mode")]
+    if not gemini_gif:
+        tools = copy.deepcopy(tools)
+        for tool in tools:
+            if tool.get("name") != "generate":
+                continue
+            properties = (tool.get("inputSchema", {}).get("properties", {})
+                          .get("parameters", {}).get("properties"))
+            if isinstance(properties, dict):
+                for key in ("aspect_ratio", "edit_mode", "duration_seconds"):
+                    properties.pop(key, None)
+    return {**spec, "tools": tools}
 
 
 class ImageToolResult(dict):

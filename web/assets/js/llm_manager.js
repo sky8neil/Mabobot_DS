@@ -907,7 +907,11 @@ const LLMManager = {
     async loadSubTab(targetId) {
         if (['llm-capabilities', 'llm-advice', 'llm-traces'].includes(targetId)) return CapabilityCenter.load(targetId);
         if (targetId === 'llm-creation') return CreationSettings.load();
-        if (targetId === 'llm-images') return ImageGeneration.load();
+        if (targetId === 'llm-images') {
+            const loading = ImageGeneration.load();
+            VideoGeneration.load();
+            return loading;
+        }
         if (targetId === 'llm-models') return this.loadModels();
         if (targetId === 'llm-mappings') {
             if (!Object.keys(this.currentModels || {}).length) {

@@ -39,7 +39,7 @@ from .core.plugin_manager import PluginManager
 from .core.wechat_manager import WeChatManager
 from .models.base import create_tables, SessionLocal
 from .api.endpoints import assistant, assistant_judges, assistant_roles, automation, backups, capabilities, chat_policies, codex_profiles, operations, system, settings, plugins, wechat, permissions, dashboard
-from .api.endpoints import assistant_capabilities, creation, codex_skills, codex_permissions, email_notifications, image_generation
+from .api.endpoints import assistant_capabilities, creation, codex_skills, codex_permissions, email_notifications, image_generation, video_generation
 from .api import internal as internal_api
 from .api import codex_proxy
 from .api import codex_jobs
@@ -787,6 +787,7 @@ app.include_router(ai_jobs.router, prefix="/api/ai/jobs", tags=["ai-jobs"])
 app.include_router(assistant_capabilities.router, prefix="/api/assistant-capabilities", tags=["capabilities"])
 app.include_router(creation.router, prefix="/api/creation", tags=["creation"])
 app.include_router(image_generation.router, prefix="/api/image-generation", tags=["image-generation"])
+app.include_router(video_generation.router, prefix="/api/video-generation", tags=["video-generation"])
 app.include_router(codex_permissions.router, prefix="/api/codex/permissions", tags=["codex-permissions"])
 app.include_router(codex_skills.router, prefix="/api/codex/profiles", tags=["codex-skills"])
 app.include_router(wechat.router, prefix="/api/wechat", tags=["wechat"])

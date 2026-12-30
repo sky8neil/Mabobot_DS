@@ -92,6 +92,6 @@
     "max_log_days": 7,
     "image_enrichment_enabled": false,
     "image_understanding_prompt": "你是聊天记录的图片内容补充工具。\n请客观描述图片中的主要场景、对象、界面和可见文字，不要推测看不见的信息。\n如果图片包含文字，尽量准确抄录；如果没有可辨认文字，也要描述视觉内容。\n输出纯文本，先写“内容描述：”，需要时再写“可见文字：”。总长度控制在 500 字以内。",
-    "attachment_path_enabled": false
+    "attachment_path_enabled": true
   }
 }

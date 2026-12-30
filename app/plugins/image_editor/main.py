@@ -57,29 +57,37 @@ class ImageEditorPlugin:
         if event.type == EventType.LINK_MESSAGE_RECEIVED and data.get("message_type") not in {"text", "quote"}:
             return False
         keyword = str(get_config("trigger_keyword", "生图", plugin_name=PLUGIN_ID) or "生图").strip() or "生图"
-        content = str(data.get("message") or "").strip()
-        if not content.startswith(keyword):
-            return False
         wx = event.context.get("wx")
         chat = str(data.get("chat_name") or "")
         if wx is None or not chat or not event_is_fresh(event):
             return False
         bot_names = (*event.context.get("bot_mention_names", ()), data.get("bot_mention_name"), "bot", "Bot")
-        prompt = strip_bot_mentions(content[len(keyword):], bot_names, preserve_if_empty=False)
-        if not prompt or len(prompt) > 32000:
-            wx.send_message(chat, f"请在「{keyword}」后填写 1–32000 字的生图描述。")
-            return True
-
-        use_reference = event.type == EventType.QUOTE_IMAGE_MESSAGE_RECEIVED or (
-            data.get("message_type") == "quote" and (
-                data.get("has_quote_image") or data.get("has_quote_emotion")
-                or "[图片]" in str(data.get("quote_content") or "")
-            )
-        )
+        # Mentions may come before the keyword ("@bot 生图 ...") or after it
+        # ("生图 @bot ..."). Strip them first so both forms trigger the plugin.
+        content = strip_bot_mentions(str(data.get("message") or "").strip(), bot_names, preserve_if_empty=False)
+        quoted_image = self._quoted_image(event)
+        imitate = "仿照" in content
+        if not content.startswith(keyword) and not imitate:
+            return False
+        # A quote that is not an image belongs to the normal chat path.
+        if imitate and self._is_quote(event) and not quoted_image and not content.startswith(keyword):
+            return False
+        if content.startswith(keyword):
+            prompt = strip_bot_mentions(content[len(keyword):], bot_names, preserve_if_empty=False).lstrip("：:，,、 ").strip()
+            if not prompt or len(prompt) > 32000:
+                wx.send_message(chat, f"请在「{keyword}」后填写 1–32000 字的生图描述。")
+                return True
+            reference_source = "quote" if quoted_image else ""
+        else:
+            prompt = content
+            if len(prompt) > 32000:
+                wx.send_message(chat, "生图描述超过 32000 字。")
+                return True
+            reference_source = "quote" if quoted_image else "previous"
         self.context.workers.start(
             f"generate-images-{uuid.uuid4().hex[:12]}",
             self._process_command,
-            args=(event, wx, prompt, use_reference),
+            args=(event, wx, prompt, reference_source),
         )
         return True
 
@@ -102,7 +110,57 @@ class ImageEditorPlugin:
             data = source.read(generation.MAX_IMAGE_BYTES + 1)
         return generation.ImageInput.from_bytes(data, path.name)
 
-    def _process_command(self, event, wx, prompt, use_reference):
+    def _is_quote(self, event):
+        name = str(getattr(event.type, "value", "") or "")
+        return name.startswith("quote_") or event.data.get("message_type") == "quote"
+
+    def _quoted_image(self, event):
+        data = event.data
+        return event.type == EventType.QUOTE_IMAGE_MESSAGE_RECEIVED or (
+            data.get("message_type") == "quote" and (
+                data.get("has_quote_image") or data.get("has_quote_emotion")
+                or "[图片]" in str(data.get("quote_content") or "")
+            )
+        )
+
+    def _read_previous_image(self, chat, current_text):
+        """Use the image attached to the message immediately before this one."""
+        import sqlite3
+
+        db = Path(__file__).resolve().parents[3] / "data" / "chat_archive" / "index.sqlite3"
+        con = sqlite3.connect("file:" + db.as_posix() + "?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "select kind, content, payload from messages where chat=? and ifnull(deleted, 0)=0 order by seq desc limit 2",
+                (chat,),
+            ).fetchall()
+        finally:
+            con.close()
+        if not rows:
+            raise ValueError("没有上一条消息")
+        current = str(current_text or "").strip()
+        newest = str(rows[0][1] or "").strip()
+        current_archived = bool(current) and (newest == current or newest.endswith(current))
+        if current_archived:
+            if len(rows) < 2:
+                raise ValueError("没有上一条消息")
+            row = rows[1]
+        else:
+            row = rows[0]
+        kind, _content, payload = row
+        if kind != "image":
+            raise ValueError("上一条不是图片")
+        attachment = (json.loads(payload or "{}").get("metadata") or {}).get("attachment") or {}
+        if attachment.get("status") != "ready":
+            raise ValueError("上一条图片还没保存好")
+        image_path = Path(str(attachment.get("path") or ""))
+        if not image_path.is_file():
+            raise ValueError("上一条图片文件不存在")
+        with image_path.open("rb") as source:
+            data = source.read(generation.MAX_IMAGE_BYTES + 1)
+        return generation.ImageInput.from_bytes(data, image_path.name)
+
+    def _process_command(self, event, wx, prompt, reference_source):
         chat = str(event.data["chat_name"])
         stop_event = self.context.workers.stop_event
         if stop_event.is_set() or not event_is_fresh(event):
@@ -114,17 +172,24 @@ class ImageEditorPlugin:
         budget = max_batches * (timeout + (count - 1) * interval)
         # The business task starts while the source is fresh. Its bounded result
         # delivery can outlive the original event without authorizing new actions.
+        use_reference = reference_source == "quote"
         window = DeliveryWindow(chat, time.monotonic() + budget + (135 if use_reference else 0) + 120, stop_event)
         with admitted_task_scope(window, event):
             references = []
-            if use_reference:
+            if reference_source:
                 try:
-                    references.append(self._read_reference(event, wx, chat))
+                    if reference_source == "previous":
+                        references.append(self._read_previous_image(chat, str(event.data.get("message") or "")))
+                    else:
+                        references.append(self._read_reference(event, wx, chat))
                 except Exception:
-                    logger.warning("生图参考图读取失败 chat=%s message_id=%s",
-                                   chat, event.data.get("message_id"), exc_info=True)
+                    logger.warning("生图参考图读取失败 chat=%s message_id=%s source=%s",
+                                   chat, event.data.get("message_id"), reference_source, exc_info=True)
                     if not stop_event.is_set():
-                        wx.send_message(chat, "无法读取参考图，请重新引用图片后发送生图指令。")
+                        wx.send_message(
+                            chat,
+                            "没找到前面的图" if reference_source == "previous" else "无法读取参考图，请重新引用图片后发送生图指令。",
+                        )
                     return {"status": "failed", "message": "无法读取参考图"}
             if not stop_event.is_set():
                 return self._process_batches(chat, wx, prompt, references, count, max_batches, interval, timeout, budget)
@@ -168,6 +233,8 @@ class ImageEditorPlugin:
                     )
                 )
 
+            last_errors = []
+
             def generate_slot(batch, index):
                 directory = task_dir / f"batch-{batch}" / f"request-{index}"
                 request = generation.ImageRequest(
@@ -183,11 +250,18 @@ class ImageEditorPlugin:
                             run_context, f"image-editor-{batch}-{index}", snapshot, request, directory,
                             asset_request_id=task_dir.name,
                         )
-                        return self._photo_for_wechat(result.get("paths", []), directory)
+                        paths = result.get("paths", [])
+                        if not paths:
+                            reason = next((a.get("error") for a in result.get("attempts", []) if a.get("error")), "")
+                            if reason:
+                                last_errors.append(str(reason))
+                        return self._photo_for_wechat(paths, directory)
                     return self._generate_photo(policy, request, directory)
                 except Exception as exc:
                     logger.warning("生图请求失败 chat=%s batch=%d request=%d error=%s",
                                    chat, batch, index, type(exc).__name__)
+                    if str(exc):
+                        last_errors.append(str(exc))
                     return None
 
             for batch in range(1, max_batches + 1):
@@ -218,6 +292,12 @@ class ImageEditorPlugin:
                 outcome, delivery = "cancelled", "blocked"
                 return {"status": "cancelled"}
             message = f"生图失败，已尝试 {attempts} 批，未生成图片。"
+            reason = next((text for text in reversed(last_errors) if text), "")
+            if reason:
+                marker = "上游未生成图片："
+                if marker in reason:
+                    reason = reason.split(marker, 1)[1]
+                message = f"生图失败，已尝试 {attempts} 批：{reason[:160]}"
         except ActionBlocked:
             delivery = "blocked"
             return {"status": "failed", "message": "生图交付被阻止"}
