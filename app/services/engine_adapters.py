@@ -513,8 +513,10 @@ class HermesAdapter:
         return self._session_store
 
     def execute(self, request, handle):
-        api = self._api()
         context = request.context
+        if time.time() >= context.deadline:
+            raise self._deadline_error()
+        api = self._api()
         from app.services.execution_authority import chat_name
         chat = chat_name(context) if context.source_chat_id else ""
         store = self._store()
@@ -522,7 +524,7 @@ class HermesAdapter:
                                    context.purpose) or {}
         session_id = self._open_session(api, str(saved.get("native_session_id") or "")
                                         or hermes_session_id(chat, request.candidate.profile_id),
-                                        request.candidate.model)
+                                        request.candidate.model, context.deadline)
         handle.bind(session_id)
         store.activate_session_head(context)
         tools, token = None, ""
@@ -544,17 +546,27 @@ class HermesAdapter:
                 system_message = "\n\n".join(part for part in (
                     system_message, tools.delivery_instructions(), hermes_token_instructions(token)) if part)
             message = self._message(request, tools)
-            remaining = max(1.0, context.deadline - time.time())
+            remaining = context.deadline - time.time()
+            if remaining <= 0:
+                raise self._deadline_error()
             run_id = api.start_run(session_id, message, instructions=system_message,
                                    model=request.candidate.model,
                                    timeout=min(60.0, remaining))
             handle.bind(session_id, run_id)
             with self._lock:
                 self._runs[run_id] = handle
+            if time.time() >= context.deadline:
+                try:
+                    api.stop_run(run_id, timeout=10.0)
+                except ExecutionError:
+                    pass
+                raise self._deadline_error(run_id)
             status = api.wait_run(run_id, deadline=context.deadline,
                                   cancelled=handle.cancel_requested.is_set,
                                   stop=lambda: api.stop_run(run_id, timeout=10.0),
                                   poll_interval=self.poll_interval)
+            if time.time() >= context.deadline:
+                raise self._deadline_error(run_id)
             result = self._result(request, handle, status, tools)
             store.save_session(context, request.candidate, {
                 "native_session_id": session_id, "runtime_generation": request.candidate.generation,
@@ -573,21 +585,41 @@ class HermesAdapter:
                 tools.close()
 
     @staticmethod
-    def _open_session(api, session_id, model):
+    def _deadline_error(run_id=""):
+        message = "Hermes turn exceeded the host deadline"
+        if run_id:
+            message += f" (run_id={run_id})"
+        error = ExecutionError("deadline_exceeded", message)
+        if run_id:
+            error.run_id = run_id
+        return error
+
+    @staticmethod
+    def _open_session(api, session_id, model, deadline=None):
         """Ensure the Hermes session exists, rotating an id Hermes has retired.
 
         Hermes refuses to reuse the id of a deleted session
         (``session_deleted``), so a host-side reset must move to a fresh id
         instead of retrying the chat's original one forever.
         """
+        def ensure(target):
+            if deadline is None:
+                api.ensure_session(target, model=model)
+                return
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise HermesAdapter._deadline_error()
+            api.ensure_session(target, model=model,
+                               timeout=min(getattr(api, "timeout", 30.0) or 30.0, remaining))
+
         try:
-            api.ensure_session(session_id, model=model)
+            ensure(session_id)
             return session_id
         except ExecutionError as exc:
             if exc.code != "session_deleted":
                 raise
         fresh = rotated_hermes_session_id(session_id)
-        api.ensure_session(fresh, model=model)
+        ensure(fresh)
         return fresh
 
     @staticmethod

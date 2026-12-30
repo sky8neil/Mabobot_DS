@@ -85,15 +85,17 @@ class HermesClient:
     def health(self):
         return self._request("GET", "/health").json()
 
-    def ensure_session(self, session_id, *, model=None, system_prompt=None):
+    def ensure_session(self, session_id, *, model=None, system_prompt=None, timeout=None):
         """Create the host-chosen session id once; an existing row is reused."""
         body = {"id": session_id}
         if model:
             body["model"] = model
         if system_prompt:
             body["system_prompt"] = system_prompt
+        if timeout is not None:
+            timeout = min(timeout, self.timeout)
         try:
-            self._request("POST", "/api/sessions", json=body)
+            self._request("POST", "/api/sessions", json=body, timeout=timeout)
         except ExecutionError as exc:
             if exc.code != "session_exists":
                 raise
@@ -118,6 +120,8 @@ class HermesClient:
             body["instructions"] = instructions
         if model:
             body["model"] = model
+        if timeout is not None:
+            timeout = min(timeout, 60.0)
         value = self._request("POST", "/v1/runs", json=body,
                               timeout=timeout or self.timeout,
                               conflict="session_missing").json()
@@ -151,29 +155,53 @@ class HermesClient:
         retrying blindly.
         """
         stopping = False
+
+        def stop_once():
+            nonlocal stopping
+            if stopping:
+                return
+            stopping = True
+            if stop is not None:
+                try:
+                    stop()
+                except ExecutionError:
+                    pass
+
+        def deadline_error():
+            error = ExecutionError(
+                "deadline_exceeded",
+                f"Hermes turn exceeded the host deadline (run_id={run_id})")
+            error.run_id = run_id
+            return error
+
+        def remaining():
+            if deadline is None:
+                return None
+            left = deadline - time.time()
+            if left <= 0:
+                stop_once()
+                raise deadline_error()
+            return left
+
         while True:
             if cancelled is not None and not stopping and cancelled():
-                stopping = True
-                if stop is not None:
-                    try:
-                        stop()
-                    except ExecutionError:
-                        pass
+                stop_once()
+            left = remaining()
+            timeout = min(15.0, left) if left is not None else 15.0
             try:
-                status = self.get_run(run_id, timeout=15.0)
+                status = self.get_run(run_id, timeout=timeout)
             except ExecutionError as exc:
+                remaining()
                 if exc.code == "run_missing":
                     raise ExecutionError(
                         "interrupted_unknown",
                         "Hermes no longer knows this run; the result requires reconciliation")
                 raise
+            remaining()
             if str(status.get("status") or "") in TERMINAL_RUN_STATUSES:
                 return status
-            if deadline is not None and time.time() >= deadline:
-                if stop is not None and not stopping:
-                    try:
-                        stop()
-                    except ExecutionError:
-                        pass
-                raise ExecutionError("deadline_exceeded", "Hermes turn exceeded the host deadline")
-            time.sleep(poll_interval)
+            if deadline is not None:
+                left = remaining()
+                time.sleep(min(poll_interval, left))
+            else:
+                time.sleep(poll_interval)
