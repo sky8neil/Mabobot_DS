@@ -14,7 +14,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.assistant.media_intent import ACTION_VIDEO_RE as _ACTION_VIDEO_RE
 from app.assistant.media_intent import classify_text
 from app.services.message_processing import processing
 from app.services.video_generation_config import read_settings
@@ -33,16 +32,22 @@ _CANONICAL_ASPECTS = {
     "3:4": (3, 4),
     "21:9": (21, 9),
 }
-_ASPECT_TOKENS = (
-    ("9:16", ("竖屏", "竖版", "竖构图", "9:16", "9：16", "portrait", "vertical")),
-    ("16:9", ("横屏", "横版", "横构图", "16:9", "16：9", "widescreen", "landscape")),
-    ("1:1", ("1:1", "1：1", "方形", "正方形", "square")),
-    ("4:3", ("4:3", "4：3")),
-    ("3:4", ("3:4", "3：4")),
-    ("21:9", ("21:9", "21：9")),
+_ASPECT_MARKERS = (
+    ("9:16", ("竖屏", "竖版", "竖构图"), ("portrait", "vertical")),
+    ("16:9", ("横屏", "横版", "横构图"), ("widescreen", "landscape")),
+    ("1:1", ("方形", "正方形"), ("square",)),
 )
-_DURATION_RE = re.compile(r"(\d{1,2})\s*(?:秒钟?|s(?:ec(?:ond)?s?)?(?![A-Za-z]))", re.IGNORECASE)
-_RESOLUTION_RE = re.compile(r"(\d{3,4})\s*p(?![A-Za-z0-9])", re.IGNORECASE)
+_DURATION_RE = re.compile(
+    r"(?<![\d.])(-?\d+(?:\.\d+)?)\s*(?:秒钟?|s(?:ec(?:ond)?s?)?)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_RESOLUTION_RE = re.compile(
+    r"(?<![\d.])(-?\d+(?:\.\d+)?)\s*p(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_ASPECT_RE = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?)\s*[:：]\s*(\d+(?:\.\d+)?)(?!\d)"
+)
 _EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="direct-video")
 MAX_VIDEO_JOBS = 2
 _SLOTS = threading.BoundedSemaphore(MAX_VIDEO_JOBS)
@@ -94,14 +99,6 @@ def _parse_size(size: str) -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2))
 
 
-def _closest_aspect(width: int, height: int) -> str:
-    ratio = width / height if height else 16 / 9
-    return min(
-        _CANONICAL_ASPECTS,
-        key=lambda name: abs((_CANONICAL_ASPECTS[name][0] / _CANONICAL_ASPECTS[name][1]) - ratio),
-    )
-
-
 def _even_dimension(value: float) -> int:
     return max(2, int(round(value / 2.0)) * 2)
 
@@ -117,38 +114,84 @@ def _size_for_aspect(aspect: str, resolution: int) -> tuple[int, int]:
     return width, height
 
 
+def _parse_seconds(text: str, config: dict) -> int:
+    values = []
+    for match in _DURATION_RE.finditer(text):
+        raw = match.group(1)
+        if not re.fullmatch(r"\d+", raw):
+            raise ValueError(f"视频时长 {raw} 秒无效：必须为 1–30 的整数")
+        seconds = int(raw)
+        if not 1 <= seconds <= 30:
+            raise ValueError(f"视频时长 {raw} 秒无效：必须为 1–30 的整数")
+        values.append(seconds)
+    if len(set(values)) > 1:
+        raise ValueError("视频时长参数冲突，请只指定一个时长")
+    if values:
+        return values[0]
+    return max(1, min(30, int(config.get("default_seconds", 6))))
+
+
+def _parse_resolution(text: str) -> int | None:
+    values = []
+    for match in _RESOLUTION_RE.finditer(text):
+        raw = match.group(1)
+        if not re.fullmatch(r"\d+", raw):
+            raise ValueError(f"视频短边分辨率 {raw}p 无效：必须为 240–2160 的偶数")
+        value = int(raw)
+        if not 240 <= value <= 2160 or value % 2:
+            raise ValueError(f"视频短边分辨率 {raw}p 无效：必须为 240–2160 的偶数")
+        values.append(value)
+    if len(set(values)) > 1:
+        raise ValueError("视频分辨率参数冲突，请只指定一个短边分辨率")
+    return values[0] if values else None
+
+
+def _parse_aspect(text: str) -> str | None:
+    lowered = text.lower()
+    aspects = set()
+    for match in _ASPECT_RE.finditer(text):
+        ratio = f"{match.group(1)}:{match.group(2)}"
+        if ratio not in _CANONICAL_ASPECTS:
+            raise ValueError(
+                f"不支持的画幅比例 {ratio}，仅支持 16:9、9:16、1:1、4:3、3:4、21:9"
+            )
+        aspects.add(ratio)
+    for name, chinese_tokens, english_tokens in _ASPECT_MARKERS:
+        if any(token in lowered for token in chinese_tokens):
+            aspects.add(name)
+        for token in english_tokens:
+            if re.search(rf"(?<![A-Za-z]){re.escape(token)}(?![A-Za-z])", lowered):
+                aspects.add(name)
+    if len(aspects) > 1:
+        raise ValueError("画幅比例参数冲突，请只指定一个画幅比例")
+    return next(iter(aspects), None)
+
+
 def plan_request(text: str, config: dict) -> VideoPlan:
     text = str(text or "")
     default_width, default_height = _parse_size(config.get("default_size", "854x480"))
-    default_aspect = _closest_aspect(default_width, default_height)
+    seconds = _parse_seconds(text, config)
+    aspect = _parse_aspect(text)
+    resolution = _parse_resolution(text)
 
-    duration_match = _DURATION_RE.search(text)
-    if duration_match:
-        seconds = int(duration_match.group(1))
+    if aspect is None and resolution is None:
+        width, height = default_width, default_height
+    elif aspect is None:
+        if default_width >= default_height:
+            height = resolution
+            width = _even_dimension(resolution * default_width / default_height)
+        else:
+            width = resolution
+            height = _even_dimension(resolution * default_height / default_width)
     else:
-        seconds = int(config.get("default_seconds", 6))
-    seconds = max(1, min(30, seconds))
+        short_side = resolution if resolution is not None else min(default_width, default_height)
+        width, height = _size_for_aspect(aspect, short_side)
 
-    lowered = text.lower()
-    aspect = default_aspect
-    for name, tokens in _ASPECT_TOKENS:
-        if any(token in lowered for token in tokens):
-            aspect = name
-            break
-
-    resolution_match = _RESOLUTION_RE.search(text)
-    if resolution_match:
-        resolution = int(resolution_match.group(1))
-    else:
-        resolution = min(default_width, default_height)
-    resolution = max(240, min(2160, resolution))
-
-    width, height = _size_for_aspect(aspect, resolution)
     return VideoPlan(
         prompt=text,
         seconds=seconds,
         size=f"{width}x{height}",
-        target_short_side=resolution,
+        target_short_side=min(width, height),
     )
 
 
@@ -365,7 +408,7 @@ def _send_message_safe(wx_manager, chat_name: str, text: str) -> None:
 def _cancel_reason(job: VideoJob) -> str | None:
     if _SHUTDOWN.is_set():
         return "服务正在关闭，排队任务已取消"
-    if time.monotonic() > job.deadline:
+    if time.monotonic() >= job.deadline:
         return "排队超时，视频任务已取消"
     try:
         config = read_settings()
@@ -488,6 +531,7 @@ def _run_job(job: VideoJob, *, has_slot: bool = False) -> None:
             return
         config = job.config
         plan = job.plan
+        notices: list[str] = []
         request = VideoRequest(
             prompt=plan.prompt,
             seconds=plan.seconds,
@@ -495,6 +539,8 @@ def _run_job(job: VideoJob, *, has_slot: bool = False) -> None:
             image=job.image_bytes,
             timeout=float(config.get("timeout") or 1200),
             actor="direct-video",
+            deadline=job.deadline,
+            on_notice=notices.append,
         )
         output_dir = OUTPUT_ROOT / uuid.uuid4().hex
         try:
@@ -527,6 +573,9 @@ def _run_job(job: VideoJob, *, has_slot: bool = False) -> None:
                 },
             )
             return
+        for notice in notices:
+            if notice:
+                _send_message_safe(job.wx_manager, job.chat_name, str(notice))
         try:
             _deliver_video(job, path)
         except Exception as exc:
@@ -589,7 +638,11 @@ def start(
             "图生视频需要先引用一张图片，再 @我 说「图生视频 + 描述」",
         )
         return True
-    plan = plan_request(text, config)
+    try:
+        plan = plan_request(text, config)
+    except ValueError as exc:
+        _send_message_safe(wx_manager, chat_name, f"视频参数错误：{exc}")
+        return True
     frozen_config = copy.deepcopy(config)
     generation = event.context.get("_message_generation")
     if generation is None:
@@ -597,7 +650,7 @@ def start(
             generation = processing.state()[1]
         except Exception:
             generation = None
-    deadline = time.monotonic() + float(frozen_config.get("timeout") or 1200) + 300.0
+    deadline = time.monotonic() + float(frozen_config.get("timeout") or 1200)
     job = VideoJob(
         wx_manager=wx_manager,
         chat_name=chat_name,

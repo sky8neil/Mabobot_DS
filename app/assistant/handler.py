@@ -1971,13 +1971,12 @@ class AssistantHandler:
                     )
 
                 if not is_video_quote and is_mention:
-                    from app.assistant.direct_image import image_bytes_from_payload
                     direct = self._maybe_direct_media(
                         event,
                         content,
                         chat_name,
                         is_mention=True,
-                        image_bytes=image_bytes_from_payload(image_base64),
+                        image_base64=image_base64,
                     )
                     if direct is not None:
                         return direct
@@ -2738,24 +2737,42 @@ class AssistantHandler:
         except Exception:
             return ()
 
-    def _maybe_direct_media(self, event, content, chat_name, *, is_mention, image_bytes=None):
+    def _maybe_direct_media(
+        self, event, content, chat_name, *, is_mention, image_bytes=None, image_base64=None,
+    ):
         if not is_mention:
             return None
         from app.assistant.media_intent import classify_text
         text = strip_bot_mentions(str(content or ""), self._bot_names_for_chat(chat_name)).strip()
         if not text:
             return None
+        has_image = bool(image_base64) if image_base64 is not None else bool(image_bytes)
         intent = classify_text(
             text,
-            has_image=bool(image_bytes),
+            has_image=has_image,
             video_keywords=self._direct_video_keywords(),
         )
+        if intent not in {"video", "image"}:
+            return None
+        if image_base64 is not None:
+            from app.assistant.direct_image import image_bytes_from_payload
+            try:
+                image_bytes = image_bytes_from_payload(image_base64)
+                decode_error = None
+            except Exception:
+                image_bytes = None
+                decode_error = "引用图片解码失败，请重新发送原图后再试"
+            if decode_error is None and not image_bytes:
+                decode_error = "引用图片为空，请重新发送原图后再试"
+            if decode_error:
+                wx_manager = event.context.get("wx")
+                if wx_manager:
+                    wx_manager.send_message(chat_name, decode_error)
+                return True
         if intent == "video":
             from app.assistant.direct_video import start
             return start(event, text, chat_name, image_bytes=image_bytes)
-        if intent == "image":
-            return self._run_direct_image(event, text, chat_name, image_bytes=image_bytes)
-        return None
+        return self._run_direct_image(event, text, chat_name, image_bytes=image_bytes)
 
     def _maybe_direct_video(self, event, content, chat_name, *, is_mention, image_bytes=None):
         if not is_mention:

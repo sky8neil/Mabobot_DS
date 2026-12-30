@@ -94,20 +94,47 @@ const VideoGeneration = {
             .split(/[\n,，]+/)
             .map(item => item.trim())
             .filter(Boolean);
+        const status = document.getElementById('videoGenerationStatus');
+        const showError = message => {
+            if (!status) return;
+            status.className = 'small text-danger';
+            status.textContent = message;
+        };
+        const defaultSeconds = Number(value('default_seconds'));
+        if (!Number.isInteger(defaultSeconds) || defaultSeconds < 1 || defaultSeconds > 30) {
+            return showError('默认时长必须为 1–30 的整数');
+        }
+        const defaultSize = value('default_size').trim();
+        const sizeMatch = /^(\d{2,5})x(\d{2,5})$/.exec(defaultSize);
+        if (!sizeMatch) {
+            return showError('默认分辨率格式应为 宽x高');
+        }
+        const width = Number(sizeMatch[1]);
+        const height = Number(sizeMatch[2]);
+        const shortSide = Math.min(width, height);
+        const longSide = Math.max(width, height);
+        if (width % 2 !== 0 || height % 2 !== 0) {
+            return showError('默认分辨率宽高必须为偶数');
+        }
+        if (shortSide < 240 || shortSide > 2160) {
+            return showError('默认分辨率短边必须为 240–2160');
+        }
+        if (longSide > 5040) {
+            return showError('默认分辨率长边不能超过 5040');
+        }
         const payload = {
             version: this.data.version,
             enabled: form.elements.enabled.checked,
             model: value('model').trim(),
             base_url: value('base_url').trim(),
-            default_seconds: Number(value('default_seconds')),
-            default_size: value('default_size').trim(),
+            default_seconds: defaultSeconds,
+            default_size: defaultSize,
             timeout: Number(value('timeout')),
             retention_hours: Number(value('retention_hours')),
             keywords,
         };
         const apiKey = value('api_key').trim();
         if (apiKey) payload.api_key = apiKey;
-        const status = document.getElementById('videoGenerationStatus');
         const button = form.querySelector('[data-video-save]');
         this.busy = true;
         if (button) button.disabled = true;

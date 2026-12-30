@@ -74,6 +74,13 @@ def _validate_data(data) -> dict:
     width, height = (int(part) for part in default_size.split("x"))
     if width <= 0 or height <= 0:
         raise VideoConfigError("默认分辨率必须为正数")
+    if width % 2 or height % 2:
+        raise VideoConfigError("默认分辨率宽高必须为偶数")
+    short_side, long_side = min(width, height), max(width, height)
+    if not 240 <= short_side <= 2160:
+        raise VideoConfigError("默认分辨率短边必须为 240–2160")
+    if long_side > 5040:
+        raise VideoConfigError("默认分辨率长边不能超过 5040")
     timeout = data.get("timeout")
     if type(timeout) is not int or not 60 <= timeout <= 3600:
         raise VideoConfigError("超时必须为 60–3600 的整数")
