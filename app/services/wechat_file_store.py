@@ -576,6 +576,9 @@ class WeChatFileStore:
 
     def cleanup_expired(self, *, retention_days: Optional[int] = None) -> int:
         """Remove expired indexed files, never deleting outside the managed root."""
+        import logging
+
+        logger = logging.getLogger(__name__)
         if retention_days is None:
             try:
                 retention_days = int(os.getenv("WECHAT_FILE_RETENTION_DAYS") or 30)
@@ -587,30 +590,51 @@ class WeChatFileStore:
         cutoff = time.time() - int(retention_days) * 24 * 60 * 60
         with closing(self._connect()) as connection, connection:
             rows = connection.execute(
-                """SELECT file_id, saved_path FROM inbound_files WHERE received_at < ?
+                """SELECT file_id, saved_path, received_at FROM inbound_files
+                   WHERE received_at < ?
                    OR (status='staged' AND received_at < ?)""",
                 (cutoff, time.time() - 86400),
             ).fetchall()
 
         managed_root = self.download_root.resolve()
-        expired_ids = []
+        expired_rows = []
         for row in rows:
-            expired_ids.append(str(row["file_id"]))
+            file_id = str(row["file_id"])
             saved_path = row["saved_path"]
+            received_at = row["received_at"]
             if not saved_path:
+                expired_rows.append((file_id, saved_path, received_at))
                 continue
             path = local_path_from_external(saved_path)
             try:
                 resolved = path.resolve()
                 resolved.relative_to(managed_root)
             except (OSError, ValueError):
+                logger.warning(
+                    "Expired WeChat file %s path %s is outside managed root %s; removing index entry",
+                    file_id,
+                    path,
+                    managed_root,
+                )
+                expired_rows.append((file_id, saved_path, received_at))
+                continue
+            if not resolved.exists():
+                expired_rows.append((file_id, saved_path, received_at))
+                continue
+            if not (resolved.is_file() and not resolved.is_symlink()):
                 continue
             try:
-                if resolved.is_file() and not resolved.is_symlink():
-                    resolved.unlink()
-            except OSError:
+                resolved.unlink()
+            except OSError as exc:
+                logger.warning(
+                    "Failed to unlink expired WeChat file %s at %s: %s",
+                    file_id,
+                    resolved,
+                    exc,
+                )
                 continue
 
+            expired_rows.append((file_id, saved_path, received_at))
             parent = resolved.parent
             while parent != managed_root:
                 try:
@@ -619,14 +643,17 @@ class WeChatFileStore:
                     break
                 parent = parent.parent
 
-        if expired_ids:
-            placeholders = ",".join("?" for _ in expired_ids)
+        deleted = 0
+        if expired_rows:
             with closing(self._connect()) as connection, connection:
-                connection.execute(
-                    f"DELETE FROM inbound_files WHERE file_id IN ({placeholders})",
-                    expired_ids,
-                )
-        return len(expired_ids)
+                for file_id, saved_path, received_at in expired_rows:
+                    cursor = connection.execute(
+                        """DELETE FROM inbound_files
+                           WHERE file_id=? AND saved_path IS ? AND received_at=?""",
+                        (file_id, saved_path, received_at),
+                    )
+                    deleted += cursor.rowcount
+        return deleted
 
 
 _DEFAULT_STORE: Optional[WeChatFileStore] = None
