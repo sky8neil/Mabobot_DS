@@ -95,10 +95,13 @@ class ImageEditorPlugin:
                 wx.send_message(chat, "生图描述超过 32000 字。")
                 return True
             reference_source = "quote" if quoted_image else "previous"
+        reference_id = None
+        if reference_source == "previous":
+            reference_id, _error = self._resolve_previous_image(chat, event)
         self.context.workers.start(
             f"generate-images-{uuid.uuid4().hex[:12]}",
             self._process_command,
-            args=(event, wx, prompt, reference_source),
+            args=(event, wx, prompt, reference_source, reference_id),
         )
         return True
 
@@ -134,12 +137,15 @@ class ImageEditorPlugin:
             )
         )
 
+    def _archive_db_path(self) -> Path:
+        return Path(__file__).resolve().parents[3] / "data" / "chat_archive" / "index.sqlite3"
+
     def _has_previous_image(self, chat):
         """Lightweight check that the recent chat history contains an image."""
         import sqlite3
 
         try:
-            db = Path(__file__).resolve().parents[3] / "data" / "chat_archive" / "index.sqlite3"
+            db = self._archive_db_path()
             con = sqlite3.connect("file:" + db.as_posix() + "?mode=ro", uri=True)
             try:
                 rows = con.execute(
@@ -152,36 +158,87 @@ class ImageEditorPlugin:
             return False
         return any(row[0] == "image" for row in rows)
 
-    def _read_previous_image(self, chat, current_text):
-        """Use the image attached to the message immediately before this one."""
+    def _resolve_previous_image(self, chat, event) -> tuple[str | None, str]:
+        """Freeze the target previous image message ID at enqueue time."""
         import sqlite3
 
-        db = Path(__file__).resolve().parents[3] / "data" / "chat_archive" / "index.sqlite3"
+        data = event.data
+        source_id = str(data.get("archive_message_id") or data.get("message_id") or event.id)
+        source = str(data.get("archive_source") or ("wx_action" if data.get("message_id") else "event_bus"))
+        try:
+            db = self._archive_db_path()
+            con = sqlite3.connect("file:" + db.as_posix() + "?mode=ro", uri=True)
+            try:
+                alias = con.execute(
+                    "select a.message_id, m.seq from aliases a join messages m on m.id = a.message_id "
+                    "where a.chat=? and a.source=? and a.source_id=?",
+                    (chat, source, source_id),
+                ).fetchone()
+                if alias is not None:
+                    row = con.execute(
+                        "select id, kind from messages where chat=? and ifnull(deleted, 0)=0 and seq < ? "
+                        "order by seq desc limit 1",
+                        (chat, alias[1]),
+                    ).fetchone()
+                    if row is None:
+                        return None, "没有上一条消息"
+                    if row[1] != "image":
+                        return None, "上一条不是图片"
+                    return str(row[0]), ""
+                row = con.execute(
+                    "select id from messages where chat=? and ifnull(deleted, 0)=0 and kind='image' "
+                    "order by seq desc limit 1",
+                    (chat,),
+                ).fetchone()
+                if row is None:
+                    return None, "没有上一条消息"
+                return str(row[0]), ""
+            finally:
+                con.close()
+        except Exception:
+            return None, "没有上一条消息"
+
+    def _read_previous_image(self, chat, row_id):
+        """Use the image attached to the frozen previous message ID."""
+        import sqlite3
+
+        if not row_id:
+            raise ValueError("没有上一条消息")
+        db = self._archive_db_path()
         con = sqlite3.connect("file:" + db.as_posix() + "?mode=ro", uri=True)
         try:
             rows = con.execute(
-                "select kind, content, payload from messages where chat=? and ifnull(deleted, 0)=0 order by seq desc limit 2",
-                (chat,),
+                "select kind, payload from messages where id=? and chat=? and ifnull(deleted, 0)=0",
+                (row_id, chat),
             ).fetchall()
         finally:
             con.close()
         if not rows:
             raise ValueError("没有上一条消息")
-        current = str(current_text or "").strip()
-        newest = str(rows[0][1] or "").strip()
-        current_archived = bool(current) and (newest == current or newest.endswith(current))
-        if current_archived:
-            if len(rows) < 2:
-                raise ValueError("没有上一条消息")
-            row = rows[1]
-        else:
-            row = rows[0]
-        kind, _content, payload = row
+        kind, payload = rows[0]
         if kind != "image":
             raise ValueError("上一条不是图片")
-        attachment = (json.loads(payload or "{}").get("metadata") or {}).get("attachment") or {}
-        if attachment.get("status") != "ready":
-            raise ValueError("上一条图片还没保存好")
+        deadline = time.monotonic() + 20.0
+        while True:
+            attachment = (json.loads(payload or "{}").get("metadata") or {}).get("attachment") or {}
+            if attachment.get("status") == "ready":
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError("上一条图片还没保存好")
+            time.sleep(0.5)
+            con = sqlite3.connect("file:" + db.as_posix() + "?mode=ro", uri=True)
+            try:
+                rows = con.execute(
+                    "select kind, payload from messages where id=? and chat=? and ifnull(deleted, 0)=0",
+                    (row_id, chat),
+                ).fetchall()
+            finally:
+                con.close()
+            if not rows:
+                raise ValueError("没有上一条消息")
+            kind, payload = rows[0]
+            if kind != "image":
+                raise ValueError("上一条不是图片")
         image_path = Path(str(attachment.get("path") or ""))
         if not image_path.is_file():
             raise ValueError("上一条图片文件不存在")
@@ -189,7 +246,7 @@ class ImageEditorPlugin:
             data = source.read(generation.MAX_IMAGE_BYTES + 1)
         return generation.ImageInput.from_bytes(data, image_path.name)
 
-    def _process_command(self, event, wx, prompt, reference_source):
+    def _process_command(self, event, wx, prompt, reference_source, reference_id=None):
         chat = str(event.data["chat_name"])
         stop_event = self.context.workers.stop_event
         if stop_event.is_set() or not event_is_fresh(event):
@@ -208,7 +265,7 @@ class ImageEditorPlugin:
             if reference_source:
                 try:
                     if reference_source == "previous":
-                        references.append(self._read_previous_image(chat, str(event.data.get("message") or "")))
+                        references.append(self._read_previous_image(chat, reference_id))
                     else:
                         references.append(self._read_reference(event, wx, chat))
                 except Exception:
